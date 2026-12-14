@@ -1,0 +1,228 @@
+package cc.iccmc.epassnext.manager.dispimg
+
+import cc.iccmc.epassnext.wireless.WirelessFiles
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class RemoteDispImgStoreTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    private class FakeBoard {
+        val files = linkedMapOf<String, ByteArray>()
+        val dirs = mutableSetOf("/", "/dispimg", "/run", "/run/epass-operators")
+        var reloadCount = 0
+        var thumbReads = 0
+        var controlCalls = 0
+        var bulkCalls = 0
+
+        fun makeJpeg(width: Int, height: Int, fillByte: Byte = 0x42): ByteArray {
+            val sof0 = byteArrayOf(
+                0xFF.toByte(), 0xC0.toByte(), 0x00, 0x0B, 0x08,
+                (height ushr 8).toByte(), (height and 0xFF).toByte(),
+                (width ushr 8).toByte(), (width and 0xFF).toByte(),
+                0x01, 0x01, 0x11, 0x00,
+            )
+            return byteArrayOf(0xFF.toByte(), 0xD8.toByte()) + sof0 +
+                ByteArray(32) { fillByte } + byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+        }
+
+        fun service(): WirelessFiles = WirelessFiles { req ->
+            val buf = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN)
+            val op = buf.getShort(6).toInt()
+            val seq = buf.getInt(8)
+            val offset = buf.getLong(16)
+            val count = buf.getInt(24)
+            val pathLen = buf.getInt(28)
+            val path = req.decodeToString(32, 32 + pathLen)
+            val extra = req.copyOfRange(32 + pathLen, req.size)
+
+            fun reply(errno: Int = 0, next: Long = offset, amount: Int = 0, payload: ByteArray = byteArrayOf()): ByteArray {
+                val out = ByteArray(32 + payload.size)
+                ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x31534645)
+                    putShort(1)
+                    putShort(op.toShort())
+                    putInt(seq)
+                    putInt(errno)
+                    putLong(next)
+                    putInt(amount)
+                    putInt(0)
+                }
+                payload.copyInto(out, 32)
+                return out
+            }
+
+            when (op) {
+                1 -> {
+                    when {
+                        path in dirs -> {
+                            val st = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                                .putLong(0L).putLong(100L).putInt(0x41ED).array()
+                            reply(amount = 20, payload = st)
+                        }
+                        path in files -> {
+                            val size = files.getValue(path).size.toLong()
+                            val st = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                                .putLong(size).putLong(100L).putInt(0x81A4).array()
+                            reply(amount = 20, payload = st)
+                        }
+                        else -> reply(errno = 2)
+                    }
+                }
+                2 -> {
+                    val body = files[path] ?: return@WirelessFiles reply(errno = 2)
+                    if (path.startsWith("/run/epass-operators/dispimg-v1-")) thumbReads++
+                    val start = offset.toInt().coerceAtMost(body.size)
+                    val end = minOf(body.size, start + count)
+                    val slice = body.copyOfRange(start, end)
+                    reply(next = offset + slice.size, amount = slice.size, payload = slice)
+                }
+                3 -> {
+                    val existing = files[path] ?: ByteArray(0)
+                    val end = offset.toInt() + extra.size
+                    val updated = if (end > existing.size) existing.copyOf(end) else existing
+                    extra.copyInto(updated, offset.toInt())
+                    files[path] = updated
+                    reply(next = offset + extra.size, amount = extra.size)
+                }
+                4 -> {
+                    if (path !in dirs) return@WirelessFiles reply(errno = 2)
+                    val prefix = if (path == "/") "/" else "$path/"
+                    val children = files.keys
+                        .filter { it.startsWith(prefix) && '/' !in it.removePrefix(prefix) }
+                        .map { it.removePrefix(prefix) }
+                    if (offset >= children.size) {
+                        reply(next = offset, amount = 0)
+                    } else {
+                        val slice = children.drop(offset.toInt())
+                        val payload = slice.flatMap { name ->
+                            val b = name.encodeToByteArray()
+                            listOf((b.size and 0xFF).toByte(), (b.size ushr 8).toByte()) + b.toList()
+                        }.toByteArray()
+                        reply(next = children.size.toLong(), amount = payload.size, payload = payload)
+                    }
+                }
+                5 -> {
+                    dirs += path
+                    reply()
+                }
+                6 -> {
+                    if (files.remove(path) == null) reply(errno = 2) else reply()
+                }
+                7 -> {
+                    val dest = extra.decodeToString()
+                    val body = files.remove(path) ?: return@WirelessFiles reply(errno = 2)
+                    files[dest] = body
+                    reply()
+                }
+                10 -> {
+                    reloadCount++
+                    reply()
+                }
+                11 -> {
+                    if (path in files) reply(errno = 17)
+                    else {
+                        val parent = path.substringBeforeLast('/').ifEmpty { "/" }
+                        if (parent !in dirs) reply(errno = 2)
+                        else {
+                            files[path] = ByteArray(0)
+                            reply()
+                        }
+                    }
+                }
+                13 -> {
+                    val src = files[path] ?: return@WirelessFiles reply(errno = 2)
+                    if (path.endsWith(".gif", ignoreCase = true)) {
+                        reply(errno = 95)
+                    } else {
+                        val hash = RemoteDispImgStore.sha256Hex(src)
+                        val thumbPath = "/run/epass-operators/dispimg-v1-$hash.jpg"
+                        files.putIfAbsent(thumbPath, makeJpeg(135, 240, src.first()))
+                        val bytes = thumbPath.encodeToByteArray()
+                        reply(amount = bytes.size, payload = bytes)
+                    }
+                }
+                else -> error("unexpected op $op")
+            }
+        }
+
+        fun transport(): RemoteDispImgStore.Transport = object : RemoteDispImgStore.Transport {
+            override suspend fun <T> control(action: (WirelessFiles) -> T): T {
+                controlCalls++
+                return action(service())
+            }
+
+            override suspend fun <T> bulk(action: (WirelessFiles) -> T): T {
+                bulkCalls++
+                return action(service())
+            }
+        }
+    }
+
+    @Test fun bleListThumbnailCacheOverwriteAndGifFallback() = runBlocking {
+        val board = FakeBoard()
+        board.files["/dispimg/b.jpg"] = board.makeJpeg(720, 1280, 0x11)
+        board.files["/dispimg/a.gif"] = "GIF89a".encodeToByteArray()
+        board.files["/dispimg/.epass-upload-deadbeef"] = byteArrayOf(1, 2, 3)
+        board.files["/dispimg/notes.txt"] = byteArrayOf(4, 5)
+
+        val cacheDir = temp.newFolder("cache")
+        val store = RemoteDispImgStore(cacheDir, board.transport())
+
+        val listed = store.list()
+        assertEquals(listOf("a.gif", "b.jpg"), listed.map { it.name })
+        assertEquals(0, board.bulkCalls)
+
+        val firstMeta = store.loadCardMeta("b.jpg")
+        assertNotNull(firstMeta.thumbFile)
+        assertTrue(firstMeta.thumbFile!!.isFile)
+        assertEquals(1, board.thumbReads)
+
+        // 新建会话复用同一磁盘缓存目录时命中 SHA-256，不再经 BLE 重读缩略图
+        val secondStore = RemoteDispImgStore(cacheDir, board.transport())
+        val cachedMeta = secondStore.loadCardMeta("b.jpg")
+        assertEquals(firstMeta.digest, cachedMeta.digest)
+        assertEquals(1, board.thumbReads)
+
+        // 同名文件在板上被替换为新内容后，SHA-256 变化会自动拉取新缩略图
+        board.files["/dispimg/b.jpg"] = board.makeJpeg(720, 1280, 0x22)
+        val updatedMeta = secondStore.loadCardMeta("b.jpg")
+        assertNotEquals(firstMeta.digest, updatedMeta.digest)
+        assertEquals(2, board.thumbReads)
+
+        val gifMeta = store.loadCardMeta("a.gif")
+        assertTrue(gifMeta.unsupportedThumb)
+        assertNull(gifMeta.thumbFile)
+        assertEquals(0, board.bulkCalls)
+    }
+
+    @Test fun uploadRoutesBySizePrePopulatesCacheAndDeleteStaysOnBle() = runBlocking {
+        val board = FakeBoard()
+        val cacheDir = temp.newFolder("cache2")
+        val store = RemoteDispImgStore(cacheDir, board.transport())
+
+        val thumb = board.makeJpeg(135, 240, 0x33)
+        val largeJpeg = board.makeJpeg(720, 1280, 0x55) + ByteArray(70_000) { 0x55 }
+        val uploaded = store.upload("card_large.jpg", largeJpeg, thumb)
+        assertEquals(1, board.bulkCalls)
+        assertEquals(1, board.reloadCount)
+        assertArrayEquals(largeJpeg, board.files["/dispimg/card_large.jpg"])
+
+        // 刚上传的原图已落入本地指纹缓存，预览无需再开 Wi-Fi
+        val bulkBeforePreview = board.bulkCalls
+        val preview = store.fetchFullFile("card_large.jpg", uploaded.digest)
+        assertEquals(bulkBeforePreview, board.bulkCalls)
+        assertArrayEquals(largeJpeg, preview.readBytes())
+
+        // 删除与刷新直接走 BLE control 通道，不拉起 Wi-Fi
+        store.delete("card_large.jpg")
+        assertEquals(bulkBeforePreview, board.bulkCalls)
+        assertEquals(2, board.reloadCount)
+        assertFalse("/dispimg/card_large.jpg" in board.files)
+    }
+}

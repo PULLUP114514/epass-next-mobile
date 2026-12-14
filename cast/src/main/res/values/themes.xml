@@ -1,0 +1,32 @@
+<resources>
+    <attr name="epCastPanel" format="color"/>
+    <attr name="epCastOutline" format="color"/>
+    <attr name="epCastDetail" format="color"/>
+    <style name="EpassCastTheme" parent="EpassCastThemeLone"/>
+    <style name="EpassCastThemeLone" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F3EDE2</item>
+        <item name="android:colorBackground">#F3EDE2</item>
+        <item name="android:colorAccent">#E8722A</item>
+        <item name="android:textColorPrimary">#14130F</item>
+        <item name="android:statusBarColor">#F3EDE2</item>
+        <item name="android:navigationBarColor">#F3EDE2</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="epCastPanel">#FBF8F2</item>
+        <item name="epCastOutline">#CBC1B2</item>
+        <item name="epCastDetail">#5D5041</item>
+    </style>
+    <style name="EpassCastThemeSable" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A0D13</item>
+        <item name="android:colorBackground">#0A0D13</item>
+        <item name="android:colorAccent">#FFA11F</item>
+        <item name="android:textColorPrimary">#F3F1EB</item>
+        <item name="android:statusBarColor">#0A0D13</item>
+        <item name="android:navigationBarColor">#0A0D13</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="epCastPanel">#0F131B</item>
+        <item name="epCastOutline">#344154</item>
+        <item name="epCastDetail">#83BBFF</item>
+    </style>
+</resources>

@@ -1,0 +1,178 @@
+package cc.iccmc.epassnext.manager.material
+
+import cc.iccmc.epassnext.manager.model.MaterialStorage
+import cc.iccmc.epassnext.manager.model.RemoteMaterialInfo
+import cc.iccmc.epassnext.manager.repository.LibraryDevice
+import cc.iccmc.epassnext.manager.repository.safeRelativePath
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.UUID
+
+internal fun operatorRequestId() = UUID.randomUUID().toString().replace("-", "")
+internal class UnconfirmedOperatorJob(cause: Exception) : IOException("板端素材任务结果待确认，请重新核对目录", cause)
+
+internal class OperatorPackages(private val device: LibraryDevice) {
+    private fun request(action: String, vararg fields: Pair<String, String>) =
+        JSONObject().put("action", action).apply { fields.forEach { (name, value) -> put(name, value) } }
+
+    private suspend fun command(value: JSONObject) = JSONObject(device.operatorCommand(value.toString()))
+    suspend fun end(batch: String) { command(request("end", "batch" to batch)) }
+    suspend fun rescan() { command(request("rescan", "storage" to "all")) }
+    suspend fun delete(item: RemoteMaterialInfo) {
+        command(request("delete", "storage" to item.storage.protocolName, "dirName" to item.dirName))
+    }
+
+    suspend fun <T> inBatch(batch: String, block: suspend () -> T): T {
+        var failure: Throwable? = null
+        try {
+            command(request("begin", "batch" to batch))
+            return coroutineScope {
+                val heartbeat = launch(Dispatchers.IO) {
+                    while (isActive) {
+                        delay(4_000)
+                        command(request("keep", "batch" to batch))
+                    }
+                }
+                try { block() } finally { heartbeat.cancel() }
+            }
+        } catch (e: Throwable) {
+            failure = e
+            throw e
+        } finally {
+            try { withContext(NonCancellable + Dispatchers.IO) { end(batch) } }
+            catch (endError: Exception) {
+                if (failure == null) throw endError else failure.addSuppressed(endError)
+            }
+        }
+    }
+
+    private suspend fun job(req: JSONObject): JSONObject {
+        val id = operatorRequestId()
+        req.put("job", id)
+        try {
+            val ack = try { command(req) } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                command(req)
+            }
+            check(ack.getString("job") == id) { "设备返回了其他素材任务" }
+        } catch (e: CancellationException) { throw e }
+          catch (e: Exception) { throw UnconfirmedOperatorJob(e) }
+        val poll = request("poll", "job" to id)
+        while (true) {
+            val result = try { command(poll) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { throw UnconfirmedOperatorJob(e) }
+            if (!result.getBoolean("pending")) {
+                val error = result.getInt("error")
+                check(error == 0) { "板端素材任务失败 errno=$error" }
+                return result.getJSONObject("result")
+            }
+            delay(180)
+        }
+    }
+
+    suspend fun stage(batch: String, storage: MaterialStorage, payload: MaterialPayload,
+                      checkTarget: suspend () -> Unit, progress: (String, Long, Long, Boolean) -> Unit) {
+        payload.requireCurrent()
+        checkTarget()
+        val prepared = command(request("prepare", "batch" to batch, "storage" to storage.protocolName, "uuid" to payload.uuid))
+        val base = "/${storage.assetsBasePath}/.epass-operators-$batch"
+        val data = prepared.getString("stage")
+        val manifest = prepared.getString("manifest")
+        check(data == "$base/data" && manifest == "$base/manifest.json") { "板端暂存路径不匹配" }
+        payload.directories.forEach { device.mkdir("$data/$it", false, storage.protocolName) }
+        var sent = 0L
+        val entries = JSONArray()
+        for (item in payload.files) {
+            payload.requireCurrent(item)
+            val hash = MessageDigest.getInstance("SHA-256")
+            item.file.inputStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    hash.update(buf, 0, n)
+                }
+            }
+            entries.put(JSONObject().put("path", item.path).put("size", item.bytes).put("sha256", hex(hash.digest())))
+            device.uploadStagedFile(item.file, "$data/${item.path}", storage.protocolName) { n, _ ->
+                progress(item.path, sent + n, payload.bytes, true)
+            }
+            sent += item.bytes
+        }
+        val encoded = JSONObject().put("files", entries).toString().encodeToByteArray()
+        check(encoded.size <= MAX_MANIFEST) { "素材文件清单超过设备上限" }
+        device.uploadBytes(encoded, manifest, desireStorage = storage.protocolName)
+        payload.requireCurrent()
+        checkTarget()
+        job(request("commit", "batch" to batch))
+    }
+
+    suspend fun download(item: RemoteMaterialInfo, directory: File, progress: (String, Long, Long, Boolean) -> Unit) {
+        val result = job(request("export", "storage" to item.storage.protocolName, "dirName" to item.dirName))
+        val path = result.getString("manifest")
+        val digest = EXPORT.matchEntire(path)?.groupValues?.get(1) ?: error("板端整包清单路径无效")
+        val size = device.stat(path).size
+        require(size in 1..MAX_MANIFEST.toLong()) { "板端整包清单大小无效" }
+        val bytes = device.downloadFileBytes(path)
+        check(bytes.size.toLong() == size && hex(MessageDigest.getInstance("SHA-256").digest(bytes)) == digest) {
+            "整包清单校验失败"
+        }
+        val entries = parseManifest(bytes)
+        val total = entries.fold(0L) { n, entry -> Math.addExact(n, entry.size) }
+        val base = "/" + item.storage.materialDirPath(item.dirName)
+        var received = 0L
+        for (entry in entries) {
+            val target = File(directory, entry.path)
+            val parent = requireNotNull(target.parentFile)
+            check(parent.isDirectory || parent.mkdirs()) { "创建本地素材目录失败" }
+            val hash = MessageDigest.getInstance("SHA-256")
+            var count = 0L
+            val remote = "$base/${entry.path}"
+            check(device.stat(remote).size == entry.size) { "设备素材已变更，请重新下载" }
+            target.outputStream().buffered().use { out ->
+                device.readPackageFile(remote, entry.size) { chunk ->
+                    count = Math.addExact(count, chunk.size.toLong())
+                    check(count <= entry.size)
+                    out.write(chunk)
+                    hash.update(chunk)
+                    progress(entry.path, received + count, total, false)
+                }
+            }
+            check(count == entry.size && hex(hash.digest()) == entry.sha256) { "素材内容校验失败：${entry.path}" }
+            received += count
+        }
+        require(EpConfig.parse(File(directory, "epconfig.json").readText()).uuid == item.uuid) { "下载的素材标识不匹配" }
+    }
+
+    internal data class Entry(val path: String, val size: Long, val sha256: String)
+    companion object {
+        private const val MAX_MANIFEST = 2 * 1024 * 1024
+        private val HASH = Regex("[0-9a-f]{64}")
+        private val EXPORT = Regex("/run/epass-operators/pack-([0-9a-f]{64})\\.json")
+        private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
+        internal fun parseManifest(bytes: ByteArray): List<Entry> {
+            val rows = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true)).getJSONArray("files")
+            val paths = mutableSetOf<String>()
+            val entries = List(rows.length()) { i ->
+                val row = rows.getJSONObject(i)
+                val path = row.getString("path")
+                val size = when (val n = row.get("size")) {
+                    is Int -> n.toLong()
+                    is Long -> n
+                    else -> error("整包清单文件大小无效")
+                }
+                val hash = row.getString("sha256")
+                require(safeRelativePath(path) && paths.add(path) && size >= 0 && HASH.matches(hash)) { "整包清单项目无效" }
+                Entry(path, size, hash)
+            }
+            require("epconfig.json" in paths) { "整包缺少 epconfig.json" }
+            return entries
+        }
+    }
+}

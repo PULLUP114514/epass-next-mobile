@@ -1,0 +1,145 @@
+package cc.iccmc.epassnext.wireless
+
+import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.URI
+import java.nio.file.Files
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+class PackageRepositoryTest {
+    private val url = manifestUri("https://example.org/channel/manifest.json")
+    private val hash = "ab".repeat(32)
+    private val support = """{"platforms":["srgncity"],"arch":["riscv64"],"abi":[1]}"""
+    private val data = """{"schema":3,"channel":"stable",
+        "packages":[{"id":"demo","package":"epass-demo","scope":"app","kind":"app",
+        "uuid":"012bcdb6-336a-420e-9309-7d45336f90f1","releases":[
+        {"version":"1-r2","name":"演示","compatibility":$support,"artifact":{"path":"pkg/old.eppk","bytes":4,"sha256":"$hash"}},
+        {"version":"1-r10","name":"演示","compatibility":$support,"artifact":{"path":"pkg/new.eppk","bytes":4,"sha256":"$hash"}}
+        ]}],"firmware":[{"version":"2026.12.13.1","rootfs":"$hash","abi":1,
+        "compatibility":{"platforms":["srgncity"],"arch":["riscv64"]},"targets":{"boot":"$hash"},
+        "artifact":{"path":"fw/old.zip","bytes":20,"sha256":"$hash"}}]}"""
+
+    @Test fun readsHistoryAndOrdersRevisionsNumerically() {
+        val repo = parseRepository(url,data)
+        val entries = repo.packages.single().releases
+        assertEquals(listOf("1-r10","1-r2"),entries.map { it.version })
+        assertEquals("https://example.org/channel/pkg/old.eppk",entries.last().artifact.source.toString())
+        assertEquals(setOf("boot"),repo.firmware.single().targets)
+        assertTrue(packageOrder("10.2-r1","9.20-r3")>0)
+        assertTrue(packageOrder("1-r0","1-r1")<0)
+        assertTrue(ComponentVersion("demo","演示","1-r2","1-r11","","1","1").comparison.contains("降级"))
+        assertEquals("/run/epass-packages/icons/$hash",deviceIconPath(hash))
+        assertTrue(runCatching { deviceIconPath("../icon") }.isFailure)
+    }
+
+    @Test fun rejectsWrongDeviceAndNonLocalPaths() {
+        for (bad in listOf("../pkg.eppk","/a.eppk","https://elsewhere/a.eppk","pkg/%2e%2e/a.eppk","bad.apk")) {
+            assertTrue(runCatching { parseRepository(url,data.replace("pkg/old.eppk",bad)) }.isFailure)
+        }
+        for (bad in listOf(data.replace("platforms","boards"), data.replace("1-r10","1-r2"),
+            data.replace("srgncity","bad/path"), data.replace("\"schema\":3","\"schema\":2"),
+            data.replace("[\"srgncity\"]", "[\"srgncity\",\"srgncity\"]"),
+            data.replace("\"abi\":[1]", "\"abi\":[]"),
+            data.replace("old.zip","old.bin"),data.replace("boot","touch"))) {
+            assertTrue(runCatching { parseRepository(url,bad) }.isFailure)
+        }
+        assertTrue(runCatching { manifestUri("http://example.com/repo/manifest.json") }.isFailure)
+        assertTrue(runCatching { manifestUri("https://user@host/path.json") }.isFailure)
+    }
+
+    @Test fun choosesLatestMatchingBuildAndKeepsOlderReleases() {
+        val doc = JSONObject(data)
+        val releases = doc.getJSONArray("packages").getJSONObject(0).getJSONArray("releases")
+        fun variant(index: Int, platform: String, abi: Int) {
+            val row = releases.getJSONObject(index)
+            row.put("compatibility", JSONObject("""{"platforms":["$platform"],"arch":["riscv64"],"abi":[$abi]}"""))
+        }
+        variant(1, "testcity", 1)
+        releases.put(JSONObject(releases.getJSONObject(1).toString()))
+        variant(2, "srgncity", 2)
+        val repo = parseRepository(url, doc.toString())
+        val versions = repo.packages.single().releases
+        val device = PackageDevice("srgncity", "riscv64", 1)
+        assertEquals(3, versions.size)
+        assertEquals("1-r2", versions.latestFor(device)?.version)
+        assertEquals("1-r10", versions.latestFor(device.copy(abi=2))?.version)
+        assertEquals("1-r10", versions.latestFor(device.copy(platform="testcity"))?.version)
+        assertNull(versions.latestFor(device.copy(platform="unknown")))
+        assertNull(versions.latestFor(device.copy(arch="armhf")))
+        assertNull(repo.firmware.latestFor(device.copy(platform="testcity")))
+        assertNotNull(repo.firmware.latestFor(device.copy(abi=99)))
+        variant(2, "testcity", 1)
+        assertTrue(runCatching { parseRepository(url, doc.toString()) }.isFailure)
+    }
+
+    @Test fun checksWholeDownloadAndRejectsRedirects() = runBlocking {
+        val dir = Files.createTempDirectory("eppk-test").toFile()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
+        val content = "ADBd".encodeToByteArray()
+        server.createContext("/a.eppk") { request ->
+            request.sendResponseHeaders(200,content.size.toLong())
+            request.responseBody.use { it.write(content) }
+        }
+        server.createContext("/b.eppk") { req ->
+            req.responseHeaders.add("Location","/a.eppk")
+            req.sendResponseHeaders(302,-1)
+            req.close()
+        }
+        server.start()
+        try {
+            val good = RepoArtifact(URI("http://127.0.0.1:${server.address.port}/a.eppk"),4,content.sha256())
+            assertArrayEquals(content,good.download(dir).readBytes())
+            assertTrue(runCatching { good.copy(bytes=3).download(dir) }.isFailure)
+            assertTrue(runCatching { good.copy(bytes=5).download(dir) }.isFailure)
+            assertTrue(runCatching { good.copy(hash=hash).download(dir) }.isFailure)
+            assertTrue(runCatching { good.copy(source=good.source.resolve("b.eppk")).download(dir) }.isFailure)
+            assertEquals(1,dir.listFiles()!!.size)
+        } finally { server.stop(0); dir.deleteRecursively() }
+    }
+
+    @Test fun acceptsBuiltManifest() {
+        val file = System.getenv("EPASS_TEST_MANIFEST")
+        assumeTrue(!file.isNullOrBlank())
+        val repo = parseRepository(url,File(requireNotNull(file)).readText())
+        assertTrue(repo.packages.any { it.scope=="system" && it.id=="drm_app" })
+        assertEquals(7, repo.packages.count { it.scope=="system" })
+        assertEquals(7,repo.packages.count { it.scope=="app" })
+        assertTrue(repo.firmware.isNotEmpty())
+        assertTrue(repo.packages.any { it.releases.first().icon!=null })
+    }
+
+    @Test fun allReleasesMatchIndependentArtifacts() {
+        val path = System.getenv("EPASS_TEST_MANIFEST")
+        assumeTrue(!path.isNullOrBlank())
+        val manifest = File(requireNotNull(path))
+        assumeTrue(File(manifest.parentFile, "packages").isDirectory)
+        val repo = parseRepository(url, manifest.readText())
+        for (row in repo.packages) {
+            for (release in row.releases) {
+                val artifact = release.artifact
+                val file = File(manifest.parentFile, url.resolve(".").relativize(artifact.source).path)
+                assertEquals(artifact.bytes, file.length())
+                assertEquals(artifact.hash, file.readBytes().sha256())
+                val info = readEppk(file)
+                assertEquals(row.pkg, info.pkg)
+                assertEquals(row.uuid, info.uuid)
+                assertEquals(release.version, info.version)
+                assertEquals(release.compatibility, info.compatibility)
+                if (row.scope != "system") continue
+                val builtin = JSONObject().put("source", "rom").put("id", row.id).put("package", row.pkg)
+                    .put("name", release.name).put("uuid", row.uuid).put("version", "9999-r0")
+                val spec = release.compatibility
+                val fw = JSONObject().put("platform", spec.platforms.first()).put("arch", spec.arch)
+                    .put("model", "ArkEPassNext R0.6")
+                val catalog = JSONObject().put("schema", 3).put("firmware", fw).put("abi", spec.abi.first()).put("items", org.json.JSONArray().put(builtin))
+                assertTrue(info.target(catalog, true, "nand", null).downgrade)
+                assertThrows(IllegalArgumentException::class.java) { info.target(catalog, false, "nand", null) }
+            }
+        }
+    }
+}

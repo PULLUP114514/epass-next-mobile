@@ -1,0 +1,92 @@
+package cc.iccmc.epassnext.wireless
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
+import kotlin.random.Random
+
+class DeviceFeaturesTest {
+    @Test fun smallFilesStayOnBluetooth() {
+        assertFalse(needsFileWifi(0))
+        assertFalse(needsFileWifi(65536))
+        assertTrue(needsFileWifi(65537))
+        assertThrows(IllegalArgumentException::class.java) { needsFileWifi(-1) }
+    }
+
+    @Test fun settingsReadAndWriteRequireValidValuesAndReceipt() {
+        val values = byteArrayOf(5, 0, 1, 0, 2, 4, 1, 0)
+        var calls = 0
+        val service = WirelessFiles { req ->
+            calls++
+            val header = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(19, header.getShort(6).toInt())
+            assertEquals(1, header.getInt(28))
+            assertEquals(47, req[32].toInt())
+            if (calls == 1) assertEquals(0, header.getInt(24))
+            else assertArrayEquals(byteArrayOf(0, 7), req.copyOfRange(33, req.size))
+            req.copyOf(32).also {
+                ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putInt(24, 8).putInt(28, 0)
+            } + values
+        }
+        assertEquals(4, service.menuSettings()[MenuField.Interval])
+        assertThrows(IllegalArgumentException::class.java) { service.menuSettings(MenuField.Brightness, 0) }
+        assertThrows(IllegalStateException::class.java) { service.menuSettings(MenuField.Brightness, 7) }
+        values[0] = 7
+        assertEquals(7, service.menuSettings(MenuField.Brightness, 7)[MenuField.Brightness])
+        assertEquals(3, calls)
+    }
+
+    @Test fun readsDevicePresetAndDeflatedPixelCard() {
+        val plain = Base64.getDecoder().decode("AgABAgMEBQYHCAAGBuWNmuWjq+WQjOihjAIAD9I=")
+        val preset = PassCard.decode(plain)
+        assertEquals("博士", preset.name)
+        assertEquals("同行", preset.bio)
+        assertArrayEquals(byteArrayOf(2, 0), preset.icon)
+        val compressed = Base64.getDecoder().decode("AgIBAgMEBQYHCGNk43y6of9p65QXe5c9Xz3zxfJGRgYmBmYGFobQEQ4AV7U=")
+        val custom = PassCard.decode(compressed)
+        assertEquals("车站见", custom.bio)
+        assertEquals(264, custom.icon.size)
+        assertArrayEquals(ByteArray(256) { 0x55 }, custom.icon.copyOfRange(8, 264))
+        assertArrayEquals(custom.icon, PassCard.decode(custom.encode()).icon)
+        compressed[10]++
+        assertThrows(IllegalArgumentException::class.java) { PassCard.decode(compressed) }
+        assertThrows(IllegalArgumentException::class.java) { custom.copy(bio = "字".repeat(52)).encode() }
+    }
+
+    @Test fun stagedCardIsReadBackAcrossMultipleControlMessages() = runBlocking {
+        val card = PassCard(newPassId(), "名".repeat(16), "签".repeat(51), Random(7).nextBytes(264))
+        val bytes = mutableListOf<Byte>()
+        val status = """{"mode":"awake","configured":true,"enabled":true,"confirmed":true,"peer_id":"${card.id}","rf":"L1","unread":1}"""
+        val service = StreetPass { command ->
+            assertTrue(command.length <= 224)
+            val parts = command.split(' ')
+            val offset = parts[1].toInt()
+            when (parts.first()) {
+                "ble-pass-put" -> {
+                    assertEquals(bytes.size, offset)
+                    bytes.addAll(Base64.getDecoder().decode(parts[2].removePrefix("b64:")).toList())
+                    """{"staged":${bytes.size}}"""
+                }
+                "ble-pass-commit" -> {
+                    assertEquals(bytes.size, offset)
+                    assertEquals(2, parts.size)
+                    status
+                }
+                "ble-pass-read" -> "${bytes.size} " + Base64.getEncoder().encodeToString(bytes.drop(offset).take(108).toByteArray())
+                else -> error(command)
+            }
+        }
+        assertEquals("awake", service.writeCard(card).mode)
+        assertTrue(bytes.size in 217..480)
+        assertArrayEquals(card.icon, PassCard.decode(bytes.toByteArray()).icon)
+    }
+
+    @Test fun encountersKeepOnlyTheNewestValidEntryForEachId() {
+        val row = """{"peer_id":"0102030405060708","ts":10,"name":"博士","icon_kind":0,"preset_id":3,"count":1}"""
+        val data = listOf(row, "broken", row.replace("博士", "新昵称").replace(":10,", ":12,")).joinToString("\n")
+        assertEquals("新昵称", parseEncounters(data.encodeToByteArray()).single().card.name)
+    }
+}

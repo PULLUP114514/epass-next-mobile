@@ -1,0 +1,29 @@
+# Build outputs and caches
+.gradle/
+.kotlin/
+build/
+.cxx/
+.externalNativeBuild/
+DerivedData/
+__pycache__/
+*.py[cod]
+*.apk
+*.aab
+*.ipa
+*.xcarchive/
+
+# Local IDE, SDK and signing settings
+.idea/
+*.iml
+xcuserdata/
+.DS_Store
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+
+# Local test captures
+/captures/
+/docs/previews/

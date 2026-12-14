@@ -1,0 +1,296 @@
+package cc.iccmc.epassnext.wireless
+
+import cc.iccmc.epassnext.operators.OperatorQuery
+
+import kotlin.random.Random
+
+/** Next EFS1 over an authenticated /v1/files request. */
+class WirelessFiles(private val batch: (() -> Batch)?, private val exchange: (ByteArray) -> ByteArray) {
+    constructor(exchange: (ByteArray) -> ByteArray) : this(null, exchange)
+
+    class Batch(val frameSize: Int, val count: Int, val exchange: (ByteArray, Int) -> ByteArray)
+    private data class Reply(val data: ByteArray, val next: Long)
+    class FileError(val errno: Long) : IllegalStateException("设备文件服务错误 errno=$errno")
+
+    private fun call(op: Int, path: String, offset: Long = 0, count: Int = 0, data: ByteArray = byteArrayOf()): Reply {
+        val request = packet(op, path, offset, count, data, 1948)
+        return decode(request, exchange(request), 1948)
+    }
+
+    private fun packet(op: Int, path: String, offset: Long, count: Int, data: ByteArray, limit: Int): ByteArray {
+        val name = path.encodeToByteArray()
+        require(path.startsWith('/') && '\u0000' !in path && name.size + data.size <= limit - 32) { "设备路径或数据长度无效" }
+        val seq = Random.nextInt(1, Int.MAX_VALUE)
+        val request = ByteArray(32 + name.size + data.size)
+        request.setLE(0, 4, 0x31534645)
+        request.setLE(4, 2, 1)
+        request.setLE(6, 2, op.toLong())
+        request.setLE(8, 4, seq.toLong())
+        request.setLE(16, 8, offset)
+        request.setLE(24, 4, count.toLong())
+        request.setLE(28, 4, name.size.toLong())
+        name.copyInto(request, 32)
+        data.copyInto(request, 32 + name.size)
+        return request
+    }
+
+    private fun decode(request: ByteArray, reply: ByteArray, limit: Int): Reply {
+        val op = request.le(6, 2).toInt()
+        val offset = request.le(16, 8)
+        val count = request.le(24, 4).toInt()
+        check(reply.size in 32..limit && reply.le(0, 4) == 0x31534645L && reply.le(4, 2) == 1L &&
+            reply.le(6, 2) == op.toLong() && reply.le(8, 4) == request.le(8, 4) && reply.le(28, 4) == 0L) { "EFS1 回复与请求不匹配" }
+        val error = reply.le(12, 4)
+        if (error != 0L) throw FileError(error)
+        val amount = reply.le(24, 4)
+        val next = reply.le(16, 8)
+        val payload = reply.copyOfRange(32, reply.size)
+        when (op) {
+            14, 15, 17, 19 -> check(next == 0L && amount == payload.size.toLong()) { "管理回复长度或偏移不符" }
+            1, 2, 4, 9, 12, 13 -> check(amount == payload.size.toLong()) { "EFS1 回复长度不符" }
+            3 -> check(payload.isEmpty() && amount == count.toLong() && next == offset + count) { "设备未确认完整写入" }
+            else -> check(payload.isEmpty() && amount == 0L) { "EFS1 回复含有意外数据" }
+        }
+        if (op == 2) check(amount <= count && next == offset + amount) { "文件读取位置不符" }
+        return Reply(payload, next)
+    }
+
+    fun deviceInfo(): String = call(9, "/").data.decodeToString(throwOnInvalidSequence = true)
+
+    fun settings(change: ByteArray = byteArrayOf()): ByteArray {
+        require(change.isEmpty() || change.size == 2)
+        return call(19, "/", count = change.size, data = change).data
+    }
+
+    fun packageCommand(json: String): String {
+        val body = json.encodeToByteArray()
+        return call(17, "/", count = body.size, data = body).data.decodeToString(throwOnInvalidSequence = true)
+    }
+
+    fun operatorCommand(json: String): String {
+        val body = json.encodeToByteArray()
+        return call(15, "/", count = body.size, data = body).data.decodeToString(throwOnInvalidSequence = true)
+    }
+
+    fun materialCapacity(): String = call(14, "/").data.decodeToString(throwOnInvalidSequence = true)
+
+    fun operatorArtifact(query: OperatorQuery, path: String): String =
+        call(query.fileOperation, path).data.decodeToString(throwOnInvalidSequence = true)
+
+    fun refreshAssets() { call(10, "/") }
+
+    /** Caller publishes or discards the enclosing staging directory after every file verifies. */
+    fun writeStagedFile(
+        path: String, length: Long, frameSize: Int, batchCount: Int,
+        exchangeBatch: (ByteArray, Int) -> ByteArray, source: (Long, Int) -> ByteArray,
+        progress: (Long, Long) -> Unit, verifyReadback: Boolean = true,
+    ) {
+        require(length >= 0 && frameSize in 1948..7168 && batchCount in 1..16)
+        val pathLength = path.encodeToByteArray().size
+        val block = frameSize - 32 - pathLength
+        require(block > 0 && pathLength <= 1916)
+        call(11, path)
+        writeContents(path, length, frameSize, batchCount, exchangeBatch, source, progress, verifyReadback)
+    }
+
+    private fun writeContents(
+        path: String, length: Long, frameSize: Int, batchCount: Int,
+        exchangeBatch: (ByteArray, Int) -> ByteArray, source: (Long, Int) -> ByteArray,
+        progress: (Long, Long) -> Unit, verifyReadback: Boolean,
+    ) {
+        val pathLength = path.encodeToByteArray().size
+        val block = frameSize - 32 - pathLength
+        for (op in if (verifyReadback) listOf(3, 2) else listOf(3)) {
+            val window = if (op == 2) minOf(batchCount, 4094 / (34 + pathLength)) else batchCount
+            var pos = 0L
+            while (pos < length) {
+                val requests = mutableListOf<ByteArray>()
+                while (requests.size < window && pos < length) {
+                    val count = minOf(block.toLong(), length - pos).toInt()
+                    val payload = if (op == 3) source(pos, count).also { check(it.size == count) } else byteArrayOf()
+                    requests += packet(op, path, pos, count, payload, frameSize)
+                    pos += count
+                }
+                val replies = transferWindow(requests, batchCount, frameSize, op == 2, exchangeBatch)
+                if (op == 3) progress(pos, length)
+                else requests.zip(replies).forEach { (frame, reply) ->
+                    val expected = frame.le(24, 4).toInt()
+                    check(reply.data.size == expected && reply.data.contentEquals(source(frame.le(16, 8), expected))) {
+                        "暂存文件回读校验失败"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun transferWindow(requests: List<ByteArray>, batchCount: Int, frameSize: Int, read: Boolean,
+                               exchangeBatch: (ByteArray, Int) -> ByteArray): List<Reply> {
+        return if (batchCount == 1 && frameSize == 1948) {
+            listOf(decode(requests.single(), exchange(requests.single()), frameSize))
+        } else {
+            val body = ByteArray(2 + requests.size * 2 + requests.sumOf { it.size })
+            body.setLE(0, 2, requests.size.toLong())
+            var cursor = 2 + requests.size * 2
+            requests.forEachIndexed { index, frame ->
+                body.setLE(2 + index * 2, 2, frame.size.toLong())
+                frame.copyInto(body, cursor)
+                cursor += frame.size
+            }
+            val limit = if (read) requests.size * (frameSize + 2) else requests.size * 34
+            val response = exchangeBatch(body, limit)
+            cursor = 0
+            requests.map { frame ->
+                check(cursor + 2 <= response.size) { "批量回执缺失" }
+                val n = response.le(cursor, 2).toInt()
+                cursor += 2
+                check(n in 32..frameSize && n <= response.size - cursor) { "批量回执截断" }
+                decode(frame, response.copyOfRange(cursor, cursor + n), frameSize).also { cursor += n }
+            }.also { check(cursor == response.size) { "批量回执含多余数据" } }
+        }
+    }
+
+    fun readPackageFile(path: String, size: Long, frameSize: Int, batchCount: Int,
+                        exchangeBatch: (ByteArray, Int) -> ByteArray, consume: (ByteArray) -> Unit) {
+        require(size >= 0 && frameSize in 1948..7168 && batchCount in 1..16)
+        val window = minOf(batchCount, 4094 / (34 + path.encodeToByteArray().size))
+        require(window > 0)
+        var pos = 0L
+        while (pos < size) {
+            val frames = mutableListOf<ByteArray>()
+            while (frames.size < window && pos < size) {
+                val count = minOf((frameSize - 32).toLong(), size - pos).toInt()
+                frames += packet(2, path, pos, count, byteArrayOf(), frameSize)
+                pos += count
+            }
+            val replies = transferWindow(frames, batchCount, frameSize, true, exchangeBatch)
+            frames.zip(replies).forEach { (request, reply) ->
+                check(reply.data.size.toLong() == request.le(24, 4)) { "素材在下载过程中发生变化" }
+                consume(reply.data)
+            }
+        }
+    }
+
+    fun mkdir(path: String) { call(5, path) }
+    fun remove(path: String) { call(6, path) }
+    fun rename(path: String, newPath: String) {
+        require(newPath.startsWith('/') && '\u0000' !in newPath) { "请选择完整目标路径" }
+        val newName = newPath.encodeToByteArray()
+        call(7, path, count = newName.size, data = newName)
+    }
+
+    data class Stat(val size: Long, val mode: Int) {
+        val directory get() = mode and 0xf000 == 0x4000
+        val regular get() = mode and 0xf000 == 0x8000
+    }
+
+    fun stat(path: String): Stat {
+        val stat = call(1, path).data
+        check(stat.size == 20) { "文件状态长度错误" }
+        return Stat(stat.le(0, 8), stat.le(16, 4).toInt())
+    }
+
+    fun isDirectory(path: String) = stat(path).directory
+
+    data class DirectoryPage(val names: List<String>, val next: Long?)
+
+    fun listPage(path: String, cursor: Long): DirectoryPage {
+        require(cursor >= 0)
+        val reply = call(4, path, cursor, 1916)
+        if (reply.data.isEmpty()) return DirectoryPage(emptyList(), null)
+        val names = mutableListOf<String>()
+        var pos = 0
+        while (pos < reply.data.size) {
+            check(pos + 2 <= reply.data.size) { "目录项长度缺失" }
+            val length = reply.data.le(pos, 2).toInt()
+            pos += 2
+            check(length > 0 && pos + length <= reply.data.size) { "目录项名称长度无效" }
+            val name = reply.data.decodeToString(pos, pos + length, throwOnInvalidSequence = true)
+            check(name != "." && name != ".." && '/' !in name && '\u0000' !in name) { "设备返回了无效目录项" }
+            names.add(name)
+            pos += length
+        }
+        check(reply.next > cursor) { "设备返回的目录游标无效" }
+        return DirectoryPage(names, reply.next)
+    }
+
+    fun list(path: String): List<String> {
+        val names = mutableListOf<String>()
+        var cursor = 0L
+        while (true) {
+            val page = listPage(path, cursor)
+            names.addAll(page.names)
+            check(names.size <= 65536) { "目录项数量过多" }
+            cursor = page.next ?: return names
+        }
+    }
+
+    fun readRange(path: String, offset: Long, count: Int): ByteArray {
+        require(offset >= 0 && count in 1..1916)
+        return call(2, path, offset, count).data
+    }
+
+    fun readFile(path: String, maxBytes: Int): ByteArray {
+        val stat = call(1, path).data
+        check(stat.size == 20) { "文件状态长度错误" }
+        val size = stat.le(0, 8)
+        require(size in 0..maxBytes.toLong() && stat.le(16, 4).toInt() and 0xf000 == 0x8000) { "请选择大小在限制内的普通文件" }
+        val result = ByteArray(size.toInt())
+        var pos = 0
+        readTo(path, size) { chunk ->
+            chunk.copyInto(result, pos)
+            pos += chunk.size
+        }
+        return result
+    }
+
+    fun readTo(path: String, size: Long, consume: (ByteArray) -> Unit) {
+        require(size >= 0)
+        val window = if (size > 1916) batch?.invoke() else null
+        if (window != null) {
+            readPackageFile(path, size, window.frameSize, window.count, window.exchange, consume)
+            return
+        }
+        var position = 0L
+        while (position < size) {
+            val data = readRange(path, position, minOf(1916L, size - position).toInt())
+            check(data.isNotEmpty()) { "设备上的文件在读取过程中变短" }
+            consume(data)
+            position += data.size
+        }
+    }
+
+    fun writeAtomic(path: String, data: ByteArray, progress: (Long, Long) -> Unit = { _, _ -> }) {
+        writeAtomicFrom(path, data.size.toLong(), { offset, length ->
+            data.copyOfRange(offset.toInt(), offset.toInt() + length)
+        }, progress)
+    }
+
+    fun writeAtomicFrom(path: String, size: Long, source: (Long, Int) -> ByteArray, progress: (Long, Long) -> Unit) {
+        require(size >= 0)
+        require(path.substringAfterLast('/').let { it.isNotEmpty() && it != "." && it != ".." }) { "请选择目标文件" }
+        val temporary = path.substringBeforeLast('/') + "/.epass-upload-" + Random.nextLong().toULong().toString(16)
+        val block = 1916 - temporary.encodeToByteArray().size
+        require(block > 0 && temporary.encodeToByteArray().size + path.encodeToByteArray().size <= 1916) { "设备文件路径太长" }
+        val window = if (size > block) batch?.invoke() else null
+        call(11, temporary)
+        try {
+            writeContents(temporary, size, window?.frameSize ?: 1948, window?.count ?: 1,
+                window?.exchange ?: { _, _ -> error("没有批量传输通道") },
+                source, progress, verifyReadback = true)
+            rename(temporary, path)
+        } catch (failure: Exception) {
+            runCatching { call(6, temporary) }
+            throw failure
+        }
+    }
+}
+
+internal fun ByteArray.le(pos: Int, bytes: Int): Long {
+    var value = 0L
+    for (i in 0 until bytes) value = value or ((this[pos + i].toLong() and 255) shl (i * 8))
+    return value
+}
+
+internal fun ByteArray.setLE(pos: Int, bytes: Int, value: Long) {
+    for (i in 0 until bytes) this[pos + i] = (value ushr (i * 8)).toByte()
+}

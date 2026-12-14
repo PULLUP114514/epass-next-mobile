@@ -1,0 +1,129 @@
+package cc.iccmc.epassnext.wireless
+
+import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+import org.json.JSONObject
+
+internal fun JSONObject.displayVersion() = optString("app_ver").ifBlank { optString("version", "未知") }
+
+internal data class ComponentVersion(
+    val id: String, val title: String, val version: String,
+    val current: String?, val description: String,
+    val displayVersion: String, val installedVersion: String?,
+) {
+    val comparison: String get() = when {
+        current == null -> "未安装 → $displayVersion"
+        current == version -> "$displayVersion · 同版"
+        runCatching { packageOrder(version,current.orEmpty()) < 0 }.getOrDefault(false) -> "降级 $current → $version"
+        installedVersion == displayVersion -> "$displayVersion · 修订 ${current.substringAfterLast("-r")} → ${version.substringAfterLast("-r")}"
+        else -> "$installedVersion → $displayVersion"
+    }
+}
+
+internal class ReleaseBundle(private val source: File, catalog: JSONObject) {
+    val components: List<ComponentVersion>
+    val system: String
+    private val artifacts: JSONObject
+
+    private fun ZipFile.read(name: String, limit: Long = 1024 * 1024L): ByteArray {
+        val entry = getEntry(name) ?: error("发布包缺少 $name")
+        require(entry.size in 1..limit) { "发布文件长度无效" }
+        return getInputStream(entry).use { stream ->
+            val buf = ByteArray(entry.size.toInt())
+            var pos = 0
+            while (pos < buf.size) {
+                val n = stream.read(buf, pos, buf.size - pos)
+                check(n > 0) { "发布文件不完整" }
+                pos += n
+            }
+            check(stream.read() == -1)
+            buf
+        }
+    }
+
+    private fun checkFile(data: ByteArray, digest: String): ByteArray {
+        val sum = MessageDigest.getInstance("SHA-256").digest(data)
+        check(sum.joinToString("") { "%02x".format(it) } == digest) { "发布文件摘要不匹配" }
+        return sum
+    }
+
+    init {
+        val live = catalog.getJSONArray("items")
+        val active = (0 until live.length()).map { live.getJSONObject(it) }.filter { it.optBoolean("selected") }
+        val device = catalog.getJSONObject("firmware")
+        val (manifest, index) = ZipFile(source).use { zip ->
+            val raw = zip.read("release-manifest.json")
+            val release = JSONObject(raw.decodeToString())
+            check(release.getString("board") == "epass-next")
+            val packages = zip.read("packages/packages.json")
+            checkFile(packages, release.getJSONObject("packages").getString("sha256"))
+            release to JSONObject(packages.decodeToString())
+        }
+        artifacts = manifest.optJSONObject("artifacts") ?: JSONObject()
+        val support = PackageCompatibility.firmware(index)
+        check(support.platforms.single() == manifest.opt("platform")) { "固件和组件清单的平台不一致" }
+        support.mismatch(catalog.packageDevice())?.let {
+            throw IllegalArgumentException("固件与设备的$it。")
+        }
+        val abi = index.opt("abi")
+        check(abi is Int && abi in 1..65535 && abi == manifest.getJSONObject("packages").opt("abi")) {
+            "固件和组件清单的 ABI 不一致"
+        }
+        val targetDevice = PackageDevice(support.platforms.single(), support.arch, abi)
+        val built = manifest.getJSONObject("packages").getString("rootfs_id")
+        val kernel = manifest.optString("linux_version")
+        val target = manifest.optJSONObject("touch_firmware")?.optString("firmware_version") ?: "未知"
+        val match = if (device.optString("rootfs") == built) "与本机一致" else "与本机不同"
+        system = "发布系统 ${built.take(12)} · $match\nLinux $kernel · 触控目标 $target · ABI $abi"
+        val rows = index.getJSONArray("items")
+        components = (0 until rows.length()).map { i ->
+            val r = rows.getJSONObject(i)
+            check(PackageCompatibility.parse(r.getJSONObject("compatibility")).mismatch(targetDevice) == null) {
+                "内置组件与目标固件不兼容"
+            }
+            val installed = active.firstOrNull { it.optString("package") == r.getString("package") }
+            ComponentVersion(r.getString("id"), r.getString("name"), r.getString("version"),
+                installed?.optString("version"),
+                r.optString("description"), r.displayVersion(), installed?.displayVersion())
+        }.sortedBy { it.version == it.current }
+    }
+
+    fun firmware(target: OtaTarget): Pair<OtaImage, OtaImage?> {
+        require(target != OtaTarget.LOADER)
+        return ZipFile(source).use { zip ->
+            fun image(t: OtaTarget): OtaImage {
+                val name = when (t) {
+                    OtaTarget.BMC -> "esp/epass_bmc.bin"
+                    OtaTarget.BOOT -> "boot.itb"
+                    OtaTarget.ROOTFS -> "rootfs.ubi"
+                    OtaTarget.OPENSBI -> "opensbi.itb"
+                    OtaTarget.LOADER -> "u-boot.itb"
+                }
+                val entry = artifacts.getJSONObject(name)
+                if (t != OtaTarget.LOADER) check(entry.getString("ota_target") == t.name.lowercase())
+                val size = entry.getLong("bytes")
+                require(size in 1..t.limit.toLong()) { "固件大小超限" }
+                val bytes = zip.read(name, size)
+                check(bytes.size.toLong() == size)
+                return OtaImage(t, bytes, checkFile(bytes, entry.getString("sha256")))
+            }
+            image(target) to if (target == OtaTarget.BMC) null else image(OtaTarget.LOADER)
+        }
+    }
+}
+
+internal fun copyReleaseFile(input: InputStream, target: File) {
+    target.outputStream().use { output ->
+        val buf = ByteArray(65536)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            require(total <= 256L * 1024 * 1024) { "软件包过大" }
+            output.write(buf, 0, n)
+        }
+    }
+}
