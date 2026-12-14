@@ -133,71 +133,32 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                              source: RepositorySource = rememberRepositorySource(),
                              online: Boolean = false, command: String? = null, onCommandHandled: () -> Unit = {},
                              incoming: Uri? = null, onConsumed: () -> Unit = {},
-                             onBusy: (Boolean) -> Unit = {},
-                             onRelease: (String?, String) -> Unit = { _, _ -> }) {
+                             onBusy: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var data by remember(connection) { mutableStateOf<JSONObject?>(null) }
     var status by remember(connection) { mutableStateOf("") }
     var reading by remember(connection) { mutableStateOf(false) }
-    var zipUri by rememberSaveable { mutableStateOf<String?>(null) }
-    var title by rememberSaveable { mutableStateOf("") }
     var job by rememberSaveable { mutableStateOf<String?>(null) }
     var dialog by remember { mutableStateOf<InstallState?>(null) }
     var opening by remember { mutableStateOf<Job?>(null) }
     var picker by remember { mutableStateOf(false) }
-    var showRepo by rememberSaveable { mutableStateOf(false) }
-    var components by remember(connection) { mutableStateOf<List<ComponentVersion>>(emptyList()) }
-    var releaseInfo by remember(connection) { mutableStateOf("") }
+    var installed by rememberSaveable { mutableStateOf(false) }
     val connected = connection != null
     val busy = reading || dialog?.running == true
     val enabled = connected && !busy && !NextWireless.busy
     val file = dialog?.file
     DisposableEffect(file) { onDispose { file?.delete() } }
-    LaunchedEffect(zipUri, title) { onRelease(zipUri, title) }
     LaunchedEffect(busy) { onBusy(busy) }
 
-    fun clearComparison() {
-        components = emptyList()
-        releaseInfo = ""
-    }
-    fun chooseZip(value: Uri, name: String) {
-        clearComparison()
-        zipUri = value.toString()
-        title = name
-        status = ""
-        showRepo = false
-        showProgress()
-    }
-    suspend fun readBundle(catalog: JSONObject): ReleaseBundle {
-        val source = Uri.parse(requireNotNull(zipUri))
-        return withContext(Dispatchers.IO) {
-            val tmp = File.createTempFile("release-", ".zip", context.cacheDir)
-            try {
-                requireNotNull(context.contentResolver.openInputStream(source)).use { copyReleaseFile(it, tmp) }
-                ReleaseBundle(tmp, catalog)
-            } finally { tmp.delete() }
-        }
-    }
-
-    fun readCatalog(compare: Boolean = false) {
+    fun readCatalog() {
         if (!enabled || reading) return
         reading = true
         status = ""
         if (system) showProgress()
         scope.launch {
             try {
-                val catalog = requireNotNull(connection).catalog()
-                data = catalog
-                if (compare) {
-                    clearComparison()
-                    val bundle = readBundle(catalog)
-                    components = bundle.components
-                    releaseInfo = bundle.system
-                    val changed = components.count { it.version != it.current }
-                    status = if (changed == 0) "${components.size} 项系统包版本均与本机一致"
-                        else "$changed 项系统包版本与本机不同"
-                }
+                data = requireNotNull(connection).catalog()
             } catch (e: TimeoutCancellationException) { status = "读取超时，请重试。" }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { status = e.message ?: "读取失败，请重试。" }
@@ -220,13 +181,8 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                                 ?.use { if (it.moveToFirst()) it.getString(0) else null }
                         }.getOrNull() ?: source.lastPathSegment.orEmpty()
                     }
-                    if (system && name.endsWith(".zip", true)) {
-                        chooseZip(source, name)
-                        dialog = null
-                        return@launch
-                    }
                     require(name.endsWith(".eppk", true)) {
-                        if (system) "请选择系统 ZIP 或 .eppk 系统包。" else "请选择 .eppk 应用包。"
+                        if (system) "请选择 .eppk 系统包。" else "请选择 .eppk 应用包。"
                     }
                 }
                 val snapshot = File.createTempFile("install-", ".eppk", context.cacheDir)
@@ -287,8 +243,8 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
             if (command == "pick") pick.launch(arrayOf("*/*")) else readCatalog()
         }
     }
-    LaunchedEffect(connection, NextWireless.busy, dialog?.phase, showRepo) {
-        if ((!system || showRepo || dialog?.phase == InstallPhase.CONFIRM) && enabled && data == null && status.isEmpty()) {
+    LaunchedEffect(connection, NextWireless.busy, dialog?.phase) {
+        if (enabled && data == null && status.isEmpty()) {
             readCatalog()
         }
     }
@@ -320,7 +276,6 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                 }
                 val result = packages.poll(id)
                 job = null
-                clearComparison()
                 val what = if (system) "系统组件" else "应用"
                 val label = when {
                     result.getJSONObject("request").getString("action") == "remove" -> "已移除"
@@ -378,19 +333,23 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
     }
     if (picker) BlePicker { picker = false }
     if (system) {
-        OutlinedButton(enabled = !busy && !NextWireless.busy, onClick = { showRepo = !showRepo }) {
-            Text(if (showRepo) "返回本地更新" else "在线组件与固件历史")
+        SystemUpdates(source, data, connected, busy, status, onConnect = { picker = true },
+            refresh = { data = null; readCatalog() }, onLocalPackage = { pick.launch(arrayOf("*/*")) },
+            onPackage = { openPackage(remote = it) }, showProgress = showProgress)
+        if (data == null) return
+        TextButton(onClick = { installed = !installed }) {
+            Text(if (installed) "收起设备详情" else "设备详情与已安装组件")
         }
+        if (!installed) return
     }
-    if (online || showRepo) {
+    if (online && !system) {
         if (connected && data == null && status.isNotBlank()) {
             Text(status, color = MaterialTheme.colorScheme.error)
             TextButton(enabled = enabled, onClick = { readCatalog() }) { Text("重新读取设备") }
         }
         key(source.url) {
-            RepositoryPanel(source, system, data, !busy && !NextWireless.busy && (!connected || data != null),
-                onPackage = { openPackage(remote = it) }) { remote, downloaded ->
-                chooseZip(Uri.fromFile(downloaded), "系统 ${remote.release.version}.zip")
+            RepositoryPanel(source, data, !busy && !NextWireless.busy && (!connected || data != null)) {
+                openPackage(remote = it)
             }
         }
         return
@@ -398,32 +357,11 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
     if (!system && data == null && !reading && status.isBlank() && job == null) return
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (system) {
-                Text("系统组件", style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(enabled = enabled, onClick = { readCatalog() }) { Text("读取系统版本") }
-            }
             if (reading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodyMedium)
             if (!busy && job != null && dialog == null) TextButton(enabled = enabled, onClick = {
                 runJob(InstallState(InstallPhase.WORKING), null, job)
             }) { Text("查询上次任务") }
-            if (system) OutlinedButton(enabled = !busy, onClick = { pick.launch(arrayOf("*/*")) }) {
-                Text(title.ifBlank { "选择系统 ZIP 或 .eppk 系统包" })
-            }
-            if (zipUri != null) {
-                OutlinedButton(enabled = enabled, onClick = { readCatalog(compare = true) }) { Text("对比系统版本") }
-                if (releaseInfo.isNotBlank()) Text(releaseInfo)
-                components.forEach { row ->
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Column(Modifier.weight(1f)) {
-                            Text(row.title)
-                            PackageDescription(row.description)
-                        }
-                        Text(row.comparison, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
             data?.let { catalog ->
                 if (system) {
                     val fw = catalog.getJSONObject("firmware")

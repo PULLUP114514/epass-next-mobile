@@ -6,13 +6,12 @@ enum class OtaTarget(val wire: Int, val limit: Int, val title: String) {
     BOOT(1, 10 shl 20, "Linux 启动镜像"),
     ROOTFS(2, 28 shl 20, "Linux 根文件系统"),
     OPENSBI(3, 1 shl 20, "OpenSBI"),
-    LOADER(4, 4 shl 20, "维护用 U-Boot FIT"),
     BMC(7, 0x180000, "BMC（含 srgnboot、触控）");
 
     fun validate(bytes: ByteArray) {
         require(bytes.size in 1..limit) { "$title 的镜像大小超限或为空" }
         when (this) {
-            BOOT, LOADER -> require(bytes.size >= 40 && bytes.le(0, 4) == 0xedfe0dd0L) { "$title 需要完整 FIT 镜像" }
+            BOOT -> require(bytes.size >= 40 && bytes.le(0, 4) == 0xedfe0dd0L) { "$title 需要完整 FIT 镜像" }
             ROOTFS -> require(bytes.size % (128 shl 10) == 0 && bytes.le(0, 4) == 0x23494255L) { "根文件系统需要按 128 KiB 对齐的 UBI 镜像" }
             BMC -> require(bytes.size >= 288 && bytes[0].toInt() and 255 == 0xe9) { "请选择 ESP 应用镜像" }
             OPENSBI -> {
@@ -105,11 +104,13 @@ private fun otaFrame(op: Int, session: Long, seq: Int, position: Int, data: Byte
     return frame
 }
 
-/** Each invocation starts a new firmware transaction, including the RAM loader when required. */
-suspend fun installImage(link: OtaLink, image: OtaImage, loader: OtaImage?, progress: (OtaProgress) -> Unit) {
-    require(image.target != OtaTarget.LOADER)
-    val bmc = image.target == OtaTarget.BMC
-    require(bmc || loader?.target == OtaTarget.LOADER) { "此目标需要维护用 U-Boot FIT" }
+suspend fun installImage(link: OtaLink, image: OtaImage, progress: (OtaProgress) -> Unit) =
+    installImages(link, listOf(image), progress)
+
+suspend fun installImages(link: OtaLink, images: List<OtaImage>, progress: (OtaProgress) -> Unit) {
+    val targets = images.map { it.target }
+    require(targets.isNotEmpty() && targets.distinct() == targets)
+    val nand = images.filter { it.target != OtaTarget.BMC }.sortedBy { if (it.target == OtaTarget.OPENSBI) 0 else it.target.wire }
     suspend fun transfer(item: OtaImage) {
         val session = Random.nextLong(1, 0x100000000L)
         val data = item.data
@@ -117,7 +118,7 @@ suspend fun installImage(link: OtaLink, image: OtaImage, loader: OtaImage?, prog
         var offset = 0
         fun accepted(ack: OtaAck, end: Boolean = false) {
             check(ack.session == session && ack.sequence == seq && ack.received == offset &&
-                (!end || (ack.state == 4 && (item.target == OtaTarget.LOADER || ack.durable == data.size)))) {
+                (!end || (ack.state == 4 && ack.durable == data.size))) {
                 "OTA 确认的会话、进度或持久化字节不符"
             }
             progress(OtaProgress(item.target, offset, ack.durable, data.size))
@@ -139,9 +140,15 @@ suspend fun installImage(link: OtaLink, image: OtaImage, loader: OtaImage?, prog
         }
         accepted(link.send(listOf(otaFrame(12, session, ++seq, offset, byteArrayOf(), 0, 0))), end = true)
     }
-    link.command(if (bmc) "ota-bmc" else "ota")
-    if (!bmc) { link.waitStage(1); transfer(requireNotNull(loader)) }
-    link.waitStage(if (bmc) 3 else 2)
-    transfer(image)
+    images.find { it.target == OtaTarget.BMC }?.let {
+        link.command("ota-bmc")
+        link.waitStage(3)
+        transfer(it)
+    }
+    if (nand.isNotEmpty()) {
+        link.command("ota")
+        link.waitStage(2)
+        for (image in nand) transfer(image)
+    }
     link.command("ota-finish")
 }

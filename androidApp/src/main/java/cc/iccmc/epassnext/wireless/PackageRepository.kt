@@ -15,7 +15,8 @@ internal data class RepoArtifact(val source: URI, val bytes: Long, val hash: Str
 internal data class RepoVersion(
     val name: String, val description: String, val version: String, val compatibility: PackageCompatibility,
     val artifact: RepoArtifact, val icon: RepoArtifact?, val sd: Boolean,
-    val targets: Set<String> = emptySet(), val rootfs: String = "",
+    val targets: Set<String> = emptySet(), val rootfs: String = "", val bmc: String = "",
+    val targetHashes: Map<String, String> = emptyMap(),
 )
 internal data class RepoItem(val id: String, val pkg: String, val scope: String,
                              val uuid: String?, val releases: List<RepoVersion>)
@@ -87,7 +88,8 @@ internal fun parseRepository(source: URI, raw: String): PackageRepository {
                 val root = obj.getString("rootfs")
                 require(digestPattern.matches(root))
                 RepoVersion("系统固件", "Linux ${obj.optString("linux")} · ${root.take(12)}", version, spec,
-                    asset(obj.getJSONObject("artifact"), ".zip", 256L shl 20), null, false, keys, root)
+                    asset(obj.getJSONObject("artifact"), ".zip", 256L shl 20), null, false, keys, root, obj.optString("bmc"),
+                    keys.associateWith { targets.getString(it) })
             } else {
                 RepoVersion(obj.getString("name"), obj.optString("description"), version, spec,
                     asset(obj.getJSONObject("artifact"), ".eppk", 32L shl 20),

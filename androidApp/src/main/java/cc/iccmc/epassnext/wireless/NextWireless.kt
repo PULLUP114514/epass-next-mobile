@@ -86,6 +86,8 @@ object NextWireless {
     internal val busy get() = working || BootCapture.active
     internal var progress by mutableStateOf<OtaProgress?>(null)
         private set
+    internal var firmwareResult by mutableStateOf<String?>(null)
+        private set
     internal var reboot by mutableStateOf<String?>(null)
         private set
     internal val connected get() = identity != null
@@ -99,6 +101,7 @@ object NextWireless {
     internal fun perform(label: String, action: suspend () -> String) {
         if (busy) return
         working = true
+        firmwareResult = null
         message = label
         scope.launch {
             try { message = action() }
@@ -578,46 +581,75 @@ object NextWireless {
         }
     }
 
-    internal fun ota(context: Context, target: OtaTarget, uri: Uri, loaderUri: Uri?, preferWifi: Boolean,
-                     releaseZip: Boolean = false) =
+    internal fun ota(context: Context, target: OtaTarget, uri: Uri, preferWifi: Boolean) =
         perform("正在校验升级文件…") {
             suspend fun load(t: OtaTarget, file: Uri) = withContext(Dispatchers.IO) {
-                val bytes = readLocal(context.applicationContext, file, t.limit)
+                val bytes = readLocal(context, file, t.limit)
                 OtaImage(t, bytes, MessageDigest.getInstance("SHA-256").digest(bytes))
             }
-            val peer = requireNotNull(ble) { "请先连接蓝牙" }
-            val (image, loader) = if (releaseZip) {
-                val device = requireNotNull(identity)
-                val catalog = readBleCatalog(device)
-                withContext(Dispatchers.IO) {
-                    val tmp = File.createTempFile("firmware-", ".zip", context.cacheDir)
-                    try {
-                        requireNotNull(context.contentResolver.openInputStream(uri)).use { copyReleaseFile(it, tmp) }
-                        ReleaseBundle(tmp, catalog).firmware(target)
-                    } finally { tmp.delete() }
-                }
-            } else {
-                load(target, uri) to if (target == OtaTarget.BMC) null else load(OtaTarget.LOADER, requireNotNull(loaderUri))
-            }
-            check(ble === peer) { "设备已改变，请重新选择" }
-            reboot = null
-            var lastReport = 0L
-            suspend fun upload(wifi: ManagementHttp?) {
-                check(ble === peer) { "设备已改变" }
-                installImage(AndroidOtaLink(wifi, peer), image, loader) { update ->
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastReport >= 250 || update.received == update.total || update.received == 0) {
-                        progress = update
-                        message = "正在更新${update.target.title}"
-                        lastReport = now
-                    }
-                }
-            }
-            if (preferWifi) withManagementWifi(context) { upload(it) } else upload(null)
-            check(ble === peer) { "更新后蓝牙会话已结束" }
-            reboot = if (target == OtaTarget.BMC) "ota-reboot" else "boot"
-            "设备已确认完整镜像并提交，可启动新固件"
+            val peer = requireNotNull(ble)
+            val image = load(target, uri)
+            uploadFirmware(context, peer, listOf(image), preferWifi, false)
         }
+
+    internal fun installRelease(context: Context, device: JSONObject, remote: RepoVersion?, local: Uri?) =
+        perform("正在准备系统更新…") {
+            val peer = requireNotNull(ble)
+            check(identity === device) { "设备已改变，请重新检查更新" }
+            val catalog = readBleCatalog(device)
+            val images = withContext(Dispatchers.IO) {
+                val tmp = File.createTempFile("firmware-", ".zip", context.cacheDir)
+                try {
+                    if (remote != null) {
+                        remote.artifact.downloadTo(tmp) { message = "正在下载系统 ${remote.version} · $it%" }
+                    } else {
+                        requireNotNull(context.contentResolver.openInputStream(requireNotNull(local))) { "无法打开 ZIP" }
+                            .use { copyReleaseFile(it, tmp) }
+                    }
+                    message = "正在校验全部固件…"
+                    ReleaseBundle(tmp, catalog).allFirmware(remote)
+                } finally { tmp.delete() }
+            }
+            message = "正在连接设备 Wi-Fi…"
+            uploadFirmware(context, peer, images, true, true).also { firmwareResult = it }
+        }
+
+    private suspend fun uploadFirmware(context: Context, peer: NextBle, images: List<OtaImage>,
+                                       preferWifi: Boolean, autoBoot: Boolean): String {
+        check(ble === peer) { "设备已改变，请重新选择" }
+        reboot = null
+        var lastReport = 0L
+        suspend fun upload(wifi: ManagementHttp?) {
+            check(ble === peer) { "设备已改变" }
+            installImages(AndroidOtaLink(wifi, peer), images) { update ->
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastReport >= 250 || update.received == update.total || update.received == 0) {
+                    progress = update
+                    message = "正在更新${update.target.title}"
+                    lastReport = now
+                }
+            }
+        }
+        try {
+            if (preferWifi) withManagementWifi(context) { upload(it) } else upload(null)
+        } catch (e: Exception) {
+            val stage = progress?.target?.title ?: throw e
+            error("更新在$stage 阶段中断，请检查设备状态。部分固件可能已写入。\n${e.message.orEmpty()}")
+        }
+        val cmd = if (images.any { it.target == OtaTarget.BMC }) "ota-reboot" else "boot"
+        check(ble === peer) { "固件已提交，连接已断开，请重连检查版本" }
+        if (!autoBoot) {
+            reboot = cmd
+            return "设备已确认完整镜像并提交，可启动新固件"
+        }
+        message = "固件已提交，正在重启…"
+        return try {
+            peer.command(cmd)
+            "固件已提交，已请求重启。启动后请重新连接检查版本。"
+        } catch (_: Exception) {
+            "固件已提交，未收到重启确认。请重新连接检查版本。"
+        }
+    }
 
     internal fun bootUpdated() = perform("正在启动新固件…") {
         val cmd = requireNotNull(reboot)

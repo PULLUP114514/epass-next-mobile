@@ -27,8 +27,7 @@ class ReleaseBundleTest {
         val fit = ByteArray(512).apply { byteArrayOf(0xd0.toByte(),0x0d,0xfe.toByte(),0xed.toByte()).copyInto(this) }
         val release = """{"board":"epass-next","platform":"$manifestPlatform","packages":{"abi":1,"rootfs_id":"123","sha256":"${sha(packages)}"},
             "artifacts":{"esp/epass_bmc.bin":{"bytes":512,"sha256":"${sha(bmc)}","ota_target":"bmc"},
-            "boot.itb":{"bytes":512,"sha256":"${sha(fit)}","ota_target":"boot"},
-            "u-boot.itb":{"bytes":512,"sha256":"${sha(fit)}"}}}""".encodeToByteArray()
+            "boot.itb":{"bytes":512,"sha256":"${sha(fit)}","ota_target":"boot"}}}""".encodeToByteArray()
         ZipOutputStream(FileOutputStream(target)).use { out ->
             fun entry(name: String, data: ByteArray) {
                 out.putNextEntry(ZipEntry(name))
@@ -38,7 +37,6 @@ class ReleaseBundleTest {
             entry("release-manifest.json",release)
             entry("packages/packages.json",packages)
             entry("boot.itb",fit)
-            entry("u-boot.itb",fit)
             entry("esp/epass_bmc.bin",bmc)
         }
     }
@@ -65,12 +63,11 @@ class ReleaseBundleTest {
             fun release() = ReleaseBundle(zip, otherAbi)
             writeZip(zip)
             assertEquals("2-r0", release().components.single().version)
-            assertNull(release().firmware(OtaTarget.BMC).second)
-            assertEquals(OtaTarget.LOADER,release().firmware(OtaTarget.BOOT).second?.target)
-            assertTrue(runCatching { release().firmware(OtaTarget.LOADER) }.isFailure)
+            val images = release().allFirmware()
+            assertEquals(setOf(OtaTarget.BMC, OtaTarget.BOOT), images.map { it.target }.toSet())
             val otherModel = JSONObject(device.toString())
             otherModel.getJSONObject("firmware").put("model", "ArkEPassNext R0.6")
-            assertEquals(OtaTarget.BOOT, ReleaseBundle(zip, otherModel).firmware(OtaTarget.BOOT).first.target)
+            assertEquals(OtaTarget.BOOT, ReleaseBundle(zip, otherModel).firmware(OtaTarget.BOOT).target)
             for ((key, value) in mapOf("platform" to "testcity", "arch" to "armhf")) {
                 val wrong = JSONObject(device.toString())
                 wrong.getJSONObject("firmware").put(key, value)
@@ -80,8 +77,9 @@ class ReleaseBundleTest {
             assertTrue(runCatching { release() }.isFailure)
             writeZip(zip, componentAbi = 2)
             assertTrue(runCatching { release() }.isFailure)
-            for (name in listOf("esp/epass_bmc.bin","boot.itb","u-boot.itb")) {
+            for (name in listOf("esp/epass_bmc.bin","boot.itb")) {
                 writeZip(zip, name)
+                assertTrue(runCatching { release().allFirmware() }.isFailure)
                 val target = if (name.endsWith(".bin")) OtaTarget.BMC else OtaTarget.BOOT
                 assertTrue(name,runCatching { release().firmware(target) }.isFailure)
             }
@@ -93,6 +91,7 @@ class ReleaseBundleTest {
         assumeTrue(!path.isNullOrEmpty())
         val zip = File(requireNotNull(path))
         val release = ReleaseBundle(zip,device)
+        assertEquals(4, release.allFirmware().size)
         val setup = release.components.single { it.id == "quick_start" }
         assertEquals("快速上手", setup.title)
         assertEquals("2", setup.displayVersion)
@@ -103,10 +102,9 @@ class ReleaseBundleTest {
         ZipFile(zip).use { archive ->
             assertFalse(archive.entries().asSequence().any { it.name.endsWith(".eppk", true) })
         }
-        for (target in OtaTarget.entries.filter { it != OtaTarget.LOADER }) {
-            val (image, loader) = release.firmware(target)
+        for (target in OtaTarget.entries) {
+            val image = release.firmware(target)
             assertEquals(target, image.target)
-            assertEquals(target != OtaTarget.BMC, loader != null)
         }
     }
 }

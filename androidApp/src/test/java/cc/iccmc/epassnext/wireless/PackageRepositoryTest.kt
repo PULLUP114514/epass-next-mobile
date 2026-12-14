@@ -24,6 +24,22 @@ class PackageRepositoryTest {
         "compatibility":{"platforms":["srgncity"],"arch":["riscv64"]},"targets":{"boot":"$hash"},
         "artifact":{"path":"fw/old.zip","bytes":20,"sha256":"$hash"}}]}"""
 
+    @Test fun matchesSharedRootByBmcAndHidesIncompatibleHistory() {
+        val repo = parseRepository(url, data)
+        val old = repo.firmware.single().copy(bmc = "a")
+        val latest = old.copy(version = "2026.12.14", bmc = "b")
+        val other = old.copy(compatibility = old.compatibility.copy(platforms = setOf("other")))
+        val releases = repo.copy(firmware = listOf(other, latest, old))
+        val device = JSONObject("""{"schema":3,"abi":1,"firmware":{"platform":"srgncity","arch":"riscv64",
+            "rootfs":"$hash","bmc_version":"a"}}""")
+        val result = releases.versionsFor(device)
+        assertEquals(latest, result.latest)
+        assertEquals(old, result.current)
+        assertEquals(listOf(old), result.history)
+        device.getJSONObject("firmware").put("bmc_version", "unknown")
+        assertNull(releases.versionsFor(device).current)
+    }
+
     @Test fun readsHistoryAndOrdersRevisionsNumerically() {
         val repo = parseRepository(url,data)
         val entries = repo.packages.single().releases
@@ -119,6 +135,19 @@ class PackageRepositoryTest {
         val manifest = File(requireNotNull(path))
         assumeTrue(File(manifest.parentFile, "packages").isDirectory)
         val repo = parseRepository(url, manifest.readText())
+        for (version in repo.firmware) {
+            val file = File(manifest.parentFile, url.resolve(".").relativize(version.artifact.source).path)
+            assertEquals(version.artifact.hash, file.readBytes().sha256())
+            val fw = JSONObject().put("platform", version.compatibility.platforms.single())
+                .put("arch", version.compatibility.arch)
+            val device = JSONObject().put("schema", 3).put("abi", 1).put("firmware", fw)
+                .put("items", org.json.JSONArray())
+            val bundle = ReleaseBundle(file, device)
+            assertEquals(version.targets, bundle.allFirmware(version).map { it.target.name.lowercase() }.toSet())
+            assertThrows(IllegalArgumentException::class.java) {
+                bundle.allFirmware(version.copy(targetHashes = emptyMap()))
+            }
+        }
         for (row in repo.packages) {
             for (release in row.releases) {
                 val artifact = release.artifact

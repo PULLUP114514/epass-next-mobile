@@ -134,7 +134,7 @@ class PackageControlsTest {
         ui.setContent {
             MaterialTheme { Column(Modifier.verticalScroll(rememberScrollState())) { PackageControls(dev, system = true) } }
         }
-        ui.onNodeWithText("读取系统版本").performClick()
+        ui.onNodeWithText("设备详情与已安装组件").performClick()
         ui.onNodeWithText("主界面  1-r0").assertExists()
         ui.onNodeWithText("快速上手  2").assertExists()
         ui.onNodeWithText("了解通行证").assertExists()
@@ -205,7 +205,7 @@ class PackageControlsTest {
                 ui.setContent {
                     MaterialTheme { Column {
                         RepositoryMenu(source, enabled = true)
-                        if (online.value) RepositoryPanel(source, false, null, true, {}, { _, _ -> })
+                        if (online.value) RepositoryPanel(source, null, true) {}
                     } }
                 }
                 awaitText("first · 全部平台 · 0 个软件包")

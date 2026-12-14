@@ -25,6 +25,7 @@ internal data class ComponentVersion(
 internal class ReleaseBundle(private val source: File, catalog: JSONObject) {
     val components: List<ComponentVersion>
     val system: String
+    val rootfs: String
     private val artifacts: JSONObject
 
     private fun ZipFile.read(name: String, limit: Long = 1024 * 1024L): ByteArray {
@@ -73,6 +74,7 @@ internal class ReleaseBundle(private val source: File, catalog: JSONObject) {
         }
         val targetDevice = PackageDevice(support.platforms.single(), support.arch, abi)
         val built = manifest.getJSONObject("packages").getString("rootfs_id")
+        rootfs = built
         val kernel = manifest.optString("linux_version")
         val target = manifest.optJSONObject("touch_firmware")?.optString("firmware_version") ?: "未知"
         val match = if (device.optString("rootfs") == built) "与本机一致" else "与本机不同"
@@ -90,27 +92,38 @@ internal class ReleaseBundle(private val source: File, catalog: JSONObject) {
         }.sortedBy { it.version == it.current }
     }
 
-    fun firmware(target: OtaTarget): Pair<OtaImage, OtaImage?> {
-        require(target != OtaTarget.LOADER)
-        return ZipFile(source).use { zip ->
-            fun image(t: OtaTarget): OtaImage {
-                val name = when (t) {
-                    OtaTarget.BMC -> "esp/epass_bmc.bin"
-                    OtaTarget.BOOT -> "boot.itb"
-                    OtaTarget.ROOTFS -> "rootfs.ubi"
-                    OtaTarget.OPENSBI -> "opensbi.itb"
-                    OtaTarget.LOADER -> "u-boot.itb"
-                }
-                val entry = artifacts.getJSONObject(name)
-                if (t != OtaTarget.LOADER) check(entry.getString("ota_target") == t.name.lowercase())
-                val size = entry.getLong("bytes")
-                require(size in 1..t.limit.toLong()) { "固件大小超限" }
-                val bytes = zip.read(name, size)
-                check(bytes.size.toLong() == size)
-                return OtaImage(t, bytes, checkFile(bytes, entry.getString("sha256")))
+    fun allFirmware(remote: RepoVersion? = null): List<OtaImage> {
+        val names = artifacts.keys().asSequence().mapNotNull {
+            val entry = artifacts.getJSONObject(it)
+            if (entry.isNull("ota_target")) return@mapNotNull null
+            val target = entry.getString("ota_target")
+            if (remote != null) require(remote.targetHashes[target] == entry.getString("sha256")) {
+                "固件摘要与软件源清单不一致"
             }
-            image(target) to if (target == OtaTarget.BMC) null else image(OtaTarget.LOADER)
+            target
+        }.toList()
+        val targets = OtaTarget.entries.filter { it.name.lowercase() in names }
+        require(targets.isNotEmpty() && targets.size == names.size) { "发布包的 OTA 目标无效" }
+        if (remote != null) {
+            require(remote.rootfs == rootfs && remote.targets == names.toSet()) { "固件与软件源清单不一致" }
         }
+        return targets.map(::firmware)
+    }
+
+    fun firmware(t: OtaTarget): OtaImage = ZipFile(source).use { zip ->
+        val name = when (t) {
+            OtaTarget.BMC -> "esp/epass_bmc.bin"
+            OtaTarget.BOOT -> "boot.itb"
+            OtaTarget.ROOTFS -> "rootfs.ubi"
+            OtaTarget.OPENSBI -> "opensbi.itb"
+        }
+        val entry = artifacts.getJSONObject(name)
+        check(entry.getString("ota_target") == t.name.lowercase())
+        val size = entry.getLong("bytes")
+        require(size in 1..t.limit.toLong()) { "固件大小超限" }
+        val bytes = zip.read(name, size)
+        check(bytes.size.toLong() == size)
+        OtaImage(t, bytes, checkFile(bytes, entry.getString("sha256")))
     }
 }
 

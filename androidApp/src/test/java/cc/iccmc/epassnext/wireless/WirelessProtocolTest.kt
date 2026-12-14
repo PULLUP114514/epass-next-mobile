@@ -91,14 +91,54 @@ class WirelessProtocolTest {
         }
     }
 
+    @Test fun combinedUpdateLoadsMaintenanceOnceAndCommitsOnlyAfterLastAck() = runBlocking {
+        val events = mutableListOf<String>()
+        var failLast = false
+        val link = object : OtaLink {
+            override suspend fun command(value: String) { events.add(value) }
+            override suspend fun waitStage(stage: Int) { events.add("stage$stage") }
+            override suspend fun batchSize(target: OtaTarget) = 8
+            override suspend fun send(frames: List<ByteArray>): OtaAck {
+                val frame = words(frames.last())
+                val op = frame.getInt(4)
+                if (op == 10) events.add("image${frame.getInt(36)}")
+                val end = op == 12
+                val pos = frame.getInt(16) + if (op == 11) frame.getInt(20) else 0
+                val durable = if (end && failLast && events.last() == "image2") 0 else pos
+                return OtaAck(frame.getInt(8).toLong() and 0xffffffffL, frame.getInt(12), pos, durable,
+                    if (end) 4 else 3, 2)
+            }
+        }
+        fun image(target: OtaTarget): OtaImage {
+            val bytes = ByteArray(if (target == OtaTarget.ROOTFS) 131072 else 512)
+            when (target) {
+                OtaTarget.BMC -> bytes[0] = 0xe9.toByte()
+                OtaTarget.ROOTFS -> "UBI#".encodeToByteArray().copyInto(bytes)
+                else -> {
+                    ByteBuffer.wrap(bytes).putInt(0xd00dfeed.toInt()).putInt(bytes.size)
+                    "ePass Next OpenSBI".encodeToByteArray().copyInto(bytes, 40)
+                }
+            }
+            return OtaImage(target, bytes, ByteArray(32))
+        }
+        val images = OtaTarget.entries.map(::image)
+        installImages(link, images) {}
+        assertEquals(listOf("ota-bmc", "stage3", "image7", "ota", "stage2",
+            "image3", "image1", "image2", "ota-finish"), events)
+        events.clear()
+        failLast = true
+        assertTrue(runCatching { installImages(link, images) {} }.isFailure)
+        assertEquals("image2", events.last())
+    }
+
     @Test fun bmcChecksCrcHashEndAndDurableBeforeFinish() = runBlocking {
         val data = ByteArray(7100) { (it % 251).toByte() }.also { it[0] = 0xe9.toByte() }
         val image = OtaImage(OtaTarget.BMC, data, MessageDigest.getInstance("SHA-256").digest(data))
         val good = MockBmc(data, false)
-        installImage(good, image, null) {}
+        installImage(good, image) {}
         assertEquals(listOf("ota-bmc", "ota-finish"), good.commands)
         val bad = MockBmc(data, true)
-        assertTrue(runCatching { installImage(bad, image, null) {} }.isFailure)
+        assertTrue(runCatching { installImage(bad, image) {} }.isFailure)
         assertEquals(listOf("ota-bmc"), bad.commands)
     }
 
