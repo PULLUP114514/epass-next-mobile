@@ -110,7 +110,7 @@ fun MaterialsScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                title = { Text(if (isRemoteAvailable) "素材管理 · BLE" else "素材管理") },
+                title = { Text(if (isRemoteAvailable) "素材管理 · 蓝牙" else "素材管理") },
                 windowInsets = WindowInsets(0, 0, 0, 0),
                 actions = {
                     if (selectedTab == MaterialTab.Remote) TextButton(onClick = viewModel::rescanDevice,

@@ -9,6 +9,12 @@ import java.util.Base64
 import kotlin.random.Random
 
 class DeviceFeaturesTest {
+    @Test fun fileProgressUsesTransferredBytes() {
+        assertNull(fileTransferFraction(0, 0))
+        assertEquals(0.165512f, fileTransferFraction(951360, 5747981)!!, 0.000001f)
+        assertEquals(1f, fileTransferFraction(5747981, 5747981))
+    }
+
     @Test fun smallFilesStayOnBluetooth() {
         assertFalse(needsFileWifi(0))
         assertFalse(needsFileWifi(65536))

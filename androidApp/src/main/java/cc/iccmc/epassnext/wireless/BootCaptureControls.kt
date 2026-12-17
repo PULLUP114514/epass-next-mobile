@@ -14,7 +14,6 @@ import java.io.File
 internal fun BootCaptureControls() {
     val context = LocalContext.current
     var previous by remember { mutableStateOf<File?>(null) }
-    var shareError by remember { mutableStateOf("") }
     val phase = BootCapture.phase
     LaunchedEffect(phase) {
         if (phase == null && BootCapture.file == null) {
@@ -23,7 +22,7 @@ internal fun BootCaptureControls() {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                shareError = "读取上次采集失败：${e.localizedMessage ?: "文件不可读"}"
+                BootCapture.shareError = "读取上次采集失败：${e.localizedMessage ?: "文件不可读"}"
             }
         }
     }
@@ -33,16 +32,16 @@ internal fun BootCaptureControls() {
             if (phase == null) {
                 Text(if (NextWireless.connected) "开始后，BMC 会复位 APP，同时记录 BMC 日志和 APP 串口。"
                      else "先通过蓝牙连接设备，再采集 BMC 和 APP 的启动日志。")
-                Button(onClick = { shareError = ""; NextWireless.startBootCapture(context) },
+                Button(onClick = { NextWireless.startBootCapture(context) },
                     enabled = NextWireless.connected && !NextWireless.busy) { Text("诊断采集") }
                 if (BootCapture.result.isNotEmpty()) Text(BootCapture.result)
                 (BootCapture.file ?: previous)?.let { log ->
                     TextButton(onClick = {
-                        try { shareBootDiagnostic(context, log); shareError = "" }
-                        catch (e: Exception) { shareError = e.localizedMessage ?: "无法打开分享窗格" }
+                        try { shareBootDiagnostic(context, log); BootCapture.shareError = "" }
+                        catch (e: Exception) { BootCapture.shareError = e.localizedMessage ?: "无法打开分享窗格" }
                     }) { Text("分享上次采集的 TXT") }
                 }
-                if (shareError.isNotEmpty()) Text(shareError, color = MaterialTheme.colorScheme.error)
+                if (BootCapture.shareError.isNotEmpty()) Text(BootCapture.shareError, color = MaterialTheme.colorScheme.error)
             } else {
                 Text(when (phase) {
                     CapturePhase.Preparing -> "正在订阅两路日志…"

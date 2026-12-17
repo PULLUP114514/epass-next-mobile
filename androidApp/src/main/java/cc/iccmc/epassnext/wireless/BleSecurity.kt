@@ -61,7 +61,7 @@ internal object BleAuthErr {
 
     fun describe(code: Int): String = when (code) {
         PAIRING_CLOSED -> "设备未开启配对窗口"
-        RESCUE_INACTIVE -> "设备未处于齿轮救援态"
+        RESCUE_INACTIVE -> "通行证尚未进入齿轮救援"
         AUTH_FAILED -> "身份认证失败"
         UNKNOWN_BOND -> "设备不认识本地绑定"
         USER_REJECTED -> "设备端已拒绝配对"

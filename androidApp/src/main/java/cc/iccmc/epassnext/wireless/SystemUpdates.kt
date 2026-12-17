@@ -80,11 +80,9 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
                 enabled = connected, onClick = { close(); rescue = !rescue })
         }
     }
-    val message = session.firmwareResult ?: session.message
-    if (message.isNotBlank() && message != "蓝牙管理已连接") {
-        Text(message, style = MaterialTheme.typography.bodyMedium)
-    }
-    if (session.busy) {
+    val message = session.firmware.message
+    if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodyMedium)
+    if (session.firmware.running) {
         val p = session.progress
         if (p == null) LinearProgressIndicator(Modifier.fillMaxWidth())
         else {
@@ -93,7 +91,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
         }
     }
     if (rescue && connected) OtaControls()
-    if (session.busy) return
+    if (session.firmware.running) return
     if (!connected) {
         Text("连接通行证后自动检查更新")
         Button(onClick = onConnect, enabled = ready) { Text("连接 ePass") }

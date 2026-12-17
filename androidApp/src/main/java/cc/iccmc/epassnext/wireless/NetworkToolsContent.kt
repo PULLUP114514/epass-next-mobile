@@ -29,6 +29,7 @@ internal fun NetworkToolsPage(back: () -> Unit) {
         }
         val peer = NextWireless.identity
         if (peer == null) ConnectDevice("连接通行证后可配置和保存无线网络。")
+        if (NextWireless.networkMessage.isNotBlank()) Text(NextWireless.networkMessage)
         key(peer) { NetworkToolsContent() }
     }
 }

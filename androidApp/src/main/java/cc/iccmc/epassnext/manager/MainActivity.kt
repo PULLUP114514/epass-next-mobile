@@ -7,6 +7,8 @@ import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import cc.iccmc.epassnext.manager.repository.ManagerUpdateModel
 import cc.iccmc.epass.cast.PairCode
 import cc.iccmc.epassnext.manager.ui.navigation.AppNavigation
 import cc.iccmc.epassnext.manager.ui.theme.EPass管理器Theme
@@ -14,6 +16,7 @@ import cc.iccmc.epassnext.wireless.BootCaptureService
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    internal val managerUpdates by viewModels<ManagerUpdateModel>()
     private val hotspot = cc.iccmc.epassnext.wireless.HotspotAccess(this)
 
     override fun onDestroy() {
@@ -31,6 +34,11 @@ class MainActivity : ComponentActivity() {
                 AppNavigation()
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        managerUpdates.updates.check()
     }
 
     override fun onNewIntent(intent: Intent) {

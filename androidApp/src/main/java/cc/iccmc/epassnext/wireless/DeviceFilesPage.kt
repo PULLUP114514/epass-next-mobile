@@ -17,6 +17,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Article
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.delay
+import android.text.format.Formatter
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.BitmapFactory
@@ -33,6 +47,9 @@ import androidx.compose.ui.unit.dp
 import cc.iccmc.epassnext.manager.ui.theme.LocalDataFont
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
+
+internal fun fileTransferFraction(done: Long, total: Long): Float? =
+    if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
 
 internal fun needsFileWifi(size: Long): Boolean {
     require(size >= 0)
@@ -54,47 +71,52 @@ private suspend fun <T> transferFile(context: Context, peer: JSONObject, size: L
 }
 
 @Composable
-fun DeviceFilesPage(startPath: String = "/") {
+fun DeviceFilesPage() {
     val peer = NextWireless.identity
     if (peer == null) {
-        Text("请先在设备首页连接 BLE，再浏览板上文件。", Modifier.padding(20.dp))
+        ConnectDevice("通过蓝牙连接通行证后即可浏览文件。")
         return
     }
-    key(peer, startPath) { FilesBrowser(peer, startPath) }
+    key(peer) { FilesBrowser(peer) }
 }
 
+internal fun validDevicePath(value: String) = value == "/" ||
+    (value.startsWith("/") && value.drop(1).split('/').all(::safeName))
+
 @Composable
-private fun FilesBrowser(peer: JSONObject, startPath: String) {
+private fun FilesBrowser(peer: JSONObject) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var path by rememberSaveable { mutableStateOf(startPath) }
+    var path by rememberSaveable { mutableStateOf("/root") }
     var retry by remember { mutableIntStateOf(0) }
     var cursor by remember(path, retry) { mutableLongStateOf(0) }
     var next by remember(path, retry) { mutableStateOf<Long?>(null) }
     var stat by remember(path, retry) { mutableStateOf<WirelessFiles.Stat?>(null) }
-    var names by remember(path, retry) { mutableStateOf(emptyList<String>()) }
+    val names = remember(path, retry) { mutableStateListOf<String>() }
+    val seen = remember(path, retry) { hashSetOf<String>() }
+    var readAttempt by remember(path, retry, cursor) { mutableIntStateOf(0) }
     var bytes by remember(path, retry, cursor) { mutableStateOf(byteArrayOf()) }
     var previewText by remember(path, retry, cursor) { mutableStateOf("") }
-    var hex by remember(path) { mutableStateOf(false) }
-    var loading by remember { mutableStateOf(false) }
+    var hex by remember(path) { mutableStateOf<Boolean?>(null) }
+    var loading by remember(path, retry, cursor) { mutableStateOf(true) }
     var transferring by remember { mutableStateOf(false) }
+    var fraction by remember { mutableStateOf<Float?>(null) }
     val busy = loading || transferring || NextWireless.busy
     var error by remember(path, retry, cursor) { mutableStateOf("") }
     var status by remember(path) { mutableStateOf("") }
     var upload by rememberSaveable { mutableStateOf<Uri?>(null) }
     var destination by rememberSaveable { mutableStateOf("") }
     var jump by rememberSaveable { mutableStateOf<String?>(null) }
-    fun validPath(value: String) = value == startPath || (value.startsWith("/") &&
-        value.drop(1).split('/').all(::safeName) && (startPath == "/" || value.startsWith("$startPath/")))
+    var readError by remember(path, retry, cursor) { mutableStateOf("") }
     jump?.let { input ->
         val target = input.trimEnd('/').ifEmpty { "/" }
         AlertDialog(onDismissRequest = { jump = null }, title = { Text("打开设备路径") },
             text = {
                 OutlinedTextField(input, { jump = it }, label = { Text("文件或目录的绝对路径") },
-                    singleLine = true, isError = !validPath(target))
+                    singleLine = true, isError = !validDevicePath(target))
             },
             dismissButton = { TextButton(onClick = { jump = null }) { Text("取消") } },
-            confirmButton = { TextButton(enabled = input.isNotEmpty() && validPath(target), onClick = {
+            confirmButton = { TextButton(enabled = input.isNotEmpty() && validDevicePath(target), onClick = {
                 path = target
                 jump = null
             }) { Text("打开") } })
@@ -108,7 +130,10 @@ private fun FilesBrowser(peer: JSONObject, startPath: String) {
             try { status = action() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: "文件传输失败"; status = "" }
-            finally { transferring = false }
+            finally {
+                fraction = null
+                transferring = false
+            }
         }
     }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -136,16 +161,17 @@ private fun FilesBrowser(peer: JSONObject, startPath: String) {
                     files.readTo(source, size) {
                         stream.write(it)
                         done += it.size
+                        fraction = fileTransferFraction(done, size)
                         status = "$link · 已下载 $done / $size B"
                     }
                 }
             }
-            "已导出 $size B"
+            "已下载 $size B"
         }
     }
     upload?.let { uri ->
         val target = destination
-        val valid = target != startPath && validPath(target)
+        val valid = target != "/" && validDevicePath(target)
         AlertDialog(onDismissRequest = { upload = null }, title = { Text("上传文件") },
             text = {
                 Column {
@@ -174,6 +200,7 @@ private fun FilesBrowser(peer: JSONObject, startPath: String) {
                                     source.seek(offset)
                                     ByteArray(count).also { source.readFully(it) }
                                 }) { done, total ->
+                                    fraction = fileTransferFraction(done, total)
                                     status = if (done == total) "正在回读校验…" else "$link · 已上传 $done / $total B"
                                 }
                             }
@@ -185,61 +212,58 @@ private fun FilesBrowser(peer: JSONObject, startPath: String) {
             }) { Text("确认上传") } })
     }
     fun up() { path = path.substringBeforeLast('/').ifEmpty { "/" } }
-    BackHandler(enabled = path != startPath && !transferring) { up() }
-    LaunchedEffect(path, cursor, retry) {
+    BackHandler(enabled = path != "/" && !transferring) { up() }
+    LaunchedEffect(path, cursor, retry, readAttempt) {
         loading = true
+        readError = ""
+        val source = path
+        val offset = cursor
         try {
-            val meta = stat ?: withBleFiles(peer) { it.stat(path) }.also { stat = it }
+            val meta = stat ?: withBleFiles(peer) { it.stat(source) }.also { stat = it }
             when {
                 meta.directory -> {
-                    val page = withBleFiles(peer) { it.listPage(path, cursor) }
-                    names = (names + page.names).distinct()
+                    val page = withBleFiles(peer) { it.listPage(source, offset) }
+                    names.addAll(page.names.filter(seen::add))
                     next = page.next
                 }
                 meta.regular -> {
-                    val window = withBleFiles(peer) { it.readRange(path, cursor, 1539) }
+                    val window = withBleFiles(peer) { it.readRange(source, offset, 1539) }
                     bytes = window.copyOf(minOf(window.size, 1536))
-                    previewText = blePreviewText(window, bytes.size, cursor > 0)
-                    next = (cursor + bytes.size).takeIf { bytes.size == 1536 && (meta.size == 0L || it < meta.size) }
+                    previewText = blePreviewText(window, bytes.size, offset > 0)
+                    if (hex == null) hex = bytes.contains(0) || '\uFFFD' in previewText
+                    next = (offset + bytes.size).takeIf { bytes.size == 1536 && (meta.size == 0L || it < meta.size) }
                 }
                 else -> error = "此条目是符号链接或特殊文件。"
             }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { error = e.localizedMessage ?: "读取失败" }
+        catch (e: Exception) { readError = e.localizedMessage ?: "读取失败" }
         finally { loading = false }
     }
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("文件管理",
-                Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
-            TextButton(enabled = !busy, onClick = { jump = path }) { Text("打开路径") }
-        }
-        Text("蓝牙浏览及传输，超过 64 KiB 自动使用 Wi-Fi", style = MaterialTheme.typography.bodySmall)
-        SelectionContainer { Text(path, fontFamily = LocalDataFont.current) }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = ::up, enabled = path != startPath && !transferring) { Text("上一级") }
-            TextButton(onClick = { retry++ }, enabled = !busy) { Text("刷新") }
-            TextButton(onClick = { importer.launch(arrayOf("*/*")) },
-                enabled = !busy && (stat?.regular == true || stat?.directory == true)) { Text("上传") }
-            if (stat?.regular == true) TextButton(enabled = !busy, onClick = {
+            Text("文件管理", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            IconButton(enabled = !busy, onClick = { retry++ }) { Icon(Icons.Default.Refresh, "刷新") }
+            IconButton(enabled = !busy && (stat?.regular == true || stat?.directory == true),
+                onClick = { importer.launch(arrayOf("*/*")) }) { Icon(Icons.Default.Upload, "上传") }
+            if (stat?.regular == true) IconButton(enabled = !busy, onClick = {
                 exporter.launch(path.substringAfterLast('/'))
-            }) { Text("下载") }
+            }) { Icon(Icons.Default.Download, "下载") }
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        PathBar(path, !transferring, { path = it }, { jump = path })
+        HorizontalDivider()
+        val progress = fraction
+        if (progress != null) {
+            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+        } else if (loading || transferring) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-        if (stat?.directory == true) {
-            LazyColumn(Modifier.fillMaxSize()) {
-                items(names, key = { it }) { name ->
-                    TextButton(enabled = !busy, onClick = { path = path.trimEnd('/') + "/" + name }, modifier = Modifier.fillMaxWidth()) {
-                        Text(name, modifier = Modifier.fillMaxWidth())
-                    }
-                }
-                if (next != null) item {
-                    OutlinedButton(onClick = { cursor = next ?: cursor }, enabled = !busy) { Text("继续读取目录") }
-                }
-                if (!busy && names.isEmpty() && error.isEmpty()) item { Text("目录为空") }
-            }
+        if (readError.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(readError, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+            TextButton(enabled = !busy, onClick = { readAttempt++ }) { Text("重试") }
+        }
+        if (stat?.directory == true) key(path, retry) {
+            DirectoryList(peer, path, names, next, busy || readError.isNotEmpty() || jump != null || upload != null,
+                enabled = !transferring, onNext = { cursor = it }, onOpen = { path = it })
         } else if (stat?.regular == true) {
             if (stat!!.size in 1..8388608L && path.substringAfterLast('.').lowercase() in listOf("png", "jpg", "jpeg", "webp", "gif")) {
                 var preview by remember(path, retry) { mutableStateOf(false) }
@@ -265,20 +289,182 @@ private fun FilesBrowser(peer: JSONObject, startPath: String) {
                 else image?.let { Image(it.asImageBitmap(), "文件图片预览", Modifier.fillMaxWidth().heightIn(max = 200.dp)) }
                     ?: LinearProgressIndicator(Modifier.fillMaxWidth())
             }
-            Text("${stat!!.size} B · 偏移 $cursor B · 已读 ${bytes.size} B")
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = { cursor = (cursor - 1536).coerceAtLeast(0) }, enabled = !busy && cursor > 0) { Text("上一段") }
-                TextButton(onClick = { cursor = next ?: cursor }, enabled = !busy && next != null) { Text("下一段") }
-                TextButton(onClick = { hex = !hex }) { Text(if (hex) "显示文本" else "十六进制") }
+            key(path, retry) {
+                FilePreview(bytes, previewText, stat!!.size, cursor, next, busy, hex == true,
+                    onToggle = { hex = hex != true }, onSeek = {
+                        if (cursor != it) {
+                            next = null
+                            cursor = it
+                        }
+                    })
             }
-            val lines = remember(bytes, previewText, hex) {
-                if (hex) bytes.asList().chunked(16).map { row -> row.joinToString(" ") { "%02x".format(it.toInt() and 255) } }
-                else previewText.lines()
+        }
+    }
+}
+
+@Composable
+private fun PathBar(path: String, enabled: Boolean, open: (String) -> Unit, edit: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(enabled = enabled && path != "/", onClick = {
+            open(path.substringBeforeLast('/').ifEmpty { "/" })
+        }) { Icon(Icons.Default.ArrowUpward, "上一级") }
+        val scroll = rememberScrollState()
+        LaunchedEffect(path, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
+        Row(Modifier.weight(1f).horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(enabled = enabled, onClick = { open("/") }) { Text("/") }
+            val parts = path.split('/').filter(String::isNotEmpty)
+            parts.forEachIndexed { index, name ->
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp))
+                if (index == parts.lastIndex) {
+                    SelectionContainer { Text(name, Modifier.padding(horizontal = 8.dp), maxLines = 1) }
+                } else {
+                    TextButton(enabled = enabled, onClick = { open("/" + parts.take(index + 1).joinToString("/")) }) {
+                        Text(name)
+                    }
+                }
             }
+        }
+        IconButton(enabled = enabled, onClick = edit) { Icon(Icons.Default.Edit, "打开路径") }
+    }
+}
+
+internal fun shouldLoadDirectory(count: Int, lastVisible: Int, next: Long?, paused: Boolean) =
+    !paused && next != null && lastVisible >= 0 && lastVisible >= count - 5
+
+@Composable
+private fun DirectoryList(
+    peer: JSONObject, path: String, names: List<String>, next: Long?, paused: Boolean,
+    enabled: Boolean, onNext: (Long) -> Unit, onOpen: (String) -> Unit
+) {
+    val state = rememberLazyListState()
+    val metadata = remember { mutableStateMapOf<String, WirelessFiles.Stat?>() }
+    fun child(name: String) = path.trimEnd('/') + "/" + name
+    val nearEnd by remember(names.size, next, paused) {
+        derivedStateOf {
+            shouldLoadDirectory(names.size, state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1, next, paused)
+        }
+    }
+    LaunchedEffect(nearEnd, next) {
+        if (nearEnd && next != null) onNext(next)
+    }
+    // 目录帧只有名称。滑动停止后串行补齐可见条目，给翻页和打开文件让路。
+    LaunchedEffect(paused, nearEnd) {
+        if (paused || nearEnd) return@LaunchedEffect
+        snapshotFlow { state.layoutInfo.visibleItemsInfo.mapNotNull { names.getOrNull(it.index) } }
+            .collectLatest { visible ->
+                delay(150)
+                for (name in visible) {
+                    if (metadata.containsKey(name)) continue
+                    metadata[name] = try { withBleFiles(peer) { it.stat(child(name)) } }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                }
+            }
+    }
+    val context = LocalContext.current
+    LazyColumn(Modifier.fillMaxSize(), state = state) {
+        items(names, key = { it }) { name ->
+            val info = metadata[name]
+            val folder = info?.directory == true
+            Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { onOpen(child(name)) }
+                .heightIn(min = 56.dp).padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(when {
+                    folder -> Icons.Default.Folder
+                    info?.regular == true -> Icons.AutoMirrored.Filled.InsertDriveFile
+                    info != null -> Icons.Default.Link
+                    else -> Icons.AutoMirrored.Filled.Article
+                }, if (folder) "文件夹" else null, Modifier.size(26.dp),
+                    tint = if (folder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (info?.regular == true) Text(Formatter.formatShortFileSize(context, info.size),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (folder) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp))
+            }
+            HorizontalDivider(Modifier.padding(start = 38.dp))
+        }
+        if (!paused && names.isEmpty() && next == null) item {
+            Text("目录为空", Modifier.padding(vertical = 24.dp))
+        }
+    }
+}
+
+internal fun parseFileOffset(input: String, size: Long): Long? {
+    val value = input.trim()
+    val offset = if (value.startsWith("0x", ignoreCase = true)) value.drop(2).toLongOrNull(16)
+        else value.toLongOrNull()
+    return offset?.takeIf { it in 0 until size }
+}
+
+internal fun hexRow(bytes: ByteArray, start: Int, columns: Int, offset: Long, digits: Int): String {
+    val end = minOf(bytes.size, start + columns)
+    val address = (offset + start).toString(16).padStart(digits, '0')
+    val data = (start until end).joinToString(" ") { (bytes[it].toInt() and 255).toString(16).padStart(2, '0') }
+    val ascii = buildString {
+        for (i in start until end) append(bytes[i].toInt().let { if (it in 32..126) it.toChar() else '.' })
+    }
+    return "$address  " + data.padEnd(columns * 3 - 1) + "  $ascii"
+}
+
+@Composable
+private fun FilePreview(
+    bytes: ByteArray, text: String, size: Long, offset: Long, next: Long?, busy: Boolean,
+    hex: Boolean, onToggle: () -> Unit, onSeek: (Long) -> Unit
+) {
+    var jump by remember { mutableStateOf<String?>(null) }
+    jump?.let { input ->
+        val target = parseFileOffset(input, size)
+        AlertDialog(onDismissRequest = { jump = null }, title = { Text("跳转到偏移位置") },
+            text = {
+                OutlinedTextField(input, { jump = it }, singleLine = true, isError = input.isNotEmpty() && target == null,
+                    label = { Text("字节偏移量") }, supportingText = { Text("输入十进制数或以 0x 开头的十六进制数") })
+            }, confirmButton = {
+                TextButton(enabled = target != null && !busy, onClick = {
+                    target?.let(onSeek)
+                    jump = null
+                }) { Text("跳转") }
+            }, dismissButton = { TextButton(onClick = { jump = null }) { Text("取消") } })
+    }
+    Text("$size B · 偏移 $offset B · 已读 ${bytes.size} B", Modifier.padding(top = 8.dp),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceBetween) {
+        TextButton(onClick = { onSeek((offset - 1536).coerceAtLeast(0)) }, enabled = !busy && offset > 0) { Text("上一段") }
+        TextButton(onClick = { next?.let(onSeek) }, enabled = !busy && next != null) { Text("下一段") }
+        TextButton(onClick = { jump = "" }, enabled = !busy && size > 0) { Text("跳转") }
+        TextButton(onClick = onToggle) { Text(if (hex) "显示文本" else "十六进制") }
+    }
+    key(offset, hex) {
+        if (hex) HexPreview(bytes, offset)
+        else {
+            val lines = remember(text) { text.lines() }
             SelectionContainer {
                 LazyColumn(Modifier.fillMaxSize()) {
-                    items(lines) { Text(it, fontFamily = LocalDataFont.current,
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.horizontalScroll(rememberScrollState())) }
+                    items(lines) { Text(it, fontFamily = LocalDataFont.current, style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HexPreview(bytes: ByteArray, offset: Long) {
+    val style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace,
+        fontSize = 12.sp, lineHeight = 19.sp, letterSpacing = 0.sp)
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val digits = maxOf(8, (offset + bytes.size).toString(16).length)
+        val columns = listOf(16, 8, 4).firstOrNull {
+            measurer.measure("0".repeat(digits + 4 * it + 3), style).size.width <= constraints.maxWidth
+        } ?: 2
+        val width = maxOf(maxWidth, with(androidx.compose.ui.platform.LocalDensity.current) {
+            measurer.measure("0".repeat(digits + 4 * columns + 3), style).size.width.toDp()
+        })
+        SelectionContainer {
+            Box(Modifier.horizontalScroll(rememberScrollState())) {
+                LazyColumn(Modifier.width(width).fillMaxHeight()) {
+                    items((bytes.size + columns - 1) / columns) { index ->
+                        Text(hexRow(bytes, index * columns, columns, offset, digits), style = style, softWrap = false)
+                    }
                 }
             }
         }

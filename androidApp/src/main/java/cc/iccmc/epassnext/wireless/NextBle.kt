@@ -435,7 +435,7 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
             val mode = when {
                 info.rescue -> BlePairMode.RESCUE
                 info.pairable -> BlePairMode.NC
-                else -> throw IOException("设备尚未配对：请在设备「设置 → 蓝牙与设备 → 配对新设备」开启配对，或长按电源键 5 秒进入齿轮救援态")
+                else -> throw IOException("设备尚未配对。请在通行证上选择「设置 → 连接与设备 → 蓝牙与设备 → 配对新设备」，再扫码或从列表中选择设备。")
             }
             val (c, rec) = withTimeout(35000) {
                 BleHandshake.pair(

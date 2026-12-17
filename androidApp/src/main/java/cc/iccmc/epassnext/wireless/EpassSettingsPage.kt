@@ -209,9 +209,11 @@ internal fun EpassSettingsPage(onBack: () -> Unit, open: (String) -> Unit) {
                 }
             }
         }
-        Section("连接与维护") {
+        Section("连接与设备") {
             SettingLink("无线网络") { open("network") }
             SettingLink("擦身通信") { open("streetpass") }
+        }
+        Section("系统维护") {
             SettingLink("系统更新") { open("ota") }
             SettingLink("调试工具") { open("debug-tools") }
         }

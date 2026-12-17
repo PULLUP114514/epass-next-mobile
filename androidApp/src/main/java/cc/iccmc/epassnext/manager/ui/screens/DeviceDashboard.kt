@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import cc.iccmc.epassnext.design.DeviceIdentity
+import cc.iccmc.epassnext.manager.MainActivity
 import cc.iccmc.epassnext.manager.ui.theme.LocalNextPalette
 import cc.iccmc.epassnext.wireless.NextWireless
 import cc.iccmc.epassnext.wireless.BlePicker
@@ -25,7 +26,7 @@ fun HomeScreen(
     onTools: () -> Unit, onSettings: () -> Unit, onFiles: () -> Unit,
     onLogo: () -> Unit, onOta: () -> Unit, onWirelessTerminal: () -> Unit,
 ) {
-    val activity = LocalContext.current as android.app.Activity
+    val activity = LocalContext.current as MainActivity
     val palette = LocalNextPalette.current
     val colors = MaterialTheme.colorScheme
     val device = NextWireless.identity
@@ -95,12 +96,14 @@ fun HomeScreen(
         Surface(shape = shape, color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant)) {
             Column(Modifier.fillMaxWidth().padding(16.dp)) {
                 val connections = buildList {
-                    if (NextWireless.connected) add("BLE")
+                    if (NextWireless.connected) add("蓝牙")
                     if (NextWireless.current != null) add("Wi-Fi")
                 }
                 val status = if (connections.isNotEmpty()) connections.joinToString(" · ") + " 已连接"
                     else "尚未连接设备"
                 DeviceIdentity(palette, status)
+                val deviceMessage = NextWireless.deviceStatus.message
+                if (deviceMessage.isNotBlank()) Text(deviceMessage, style = MaterialTheme.typography.bodySmall)
                 device?.let {
                     if (NextWireless.deviceAlias.isNotBlank()) {
                         Text(NextWireless.deviceAlias, style = MaterialTheme.typography.titleMedium)
@@ -128,22 +131,34 @@ fun HomeScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(palette.action), contentColor = Color(palette.actionText))) {
                     Icon(Icons.Outlined.Bluetooth, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (device == null) "无线连接" else "选择 BLE 设备")
+                    Text(if (device == null) "无线连接" else "选择蓝牙设备")
+                }
+                if (device != null) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = NextWireless::disconnect,
+                        enabled = !NextWireless.busy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = MaterialTheme.shapes.medium
+                    ) {
+                        Icon(Icons.Outlined.LinkOff, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("断开连接")
+                    }
                 }
             }
         }
         Column {
             ToolRow(Icons.Outlined.Settings, "ePass 设置", "显示、播放、时间和网络", onSettings)
-            ToolRow(Icons.Outlined.Cast, "手机投屏", "将手机画面传到 Next") { castDialog = true }
-            if (NextWireless.message.isNotBlank() && device != null && NextWireless.message != "蓝牙管理已连接") {
-                Text(NextWireless.message, style = MaterialTheme.typography.bodySmall)
-            }
+            val castDetail = NextWireless.castMessage.takeIf { device != null && it.isNotBlank() }
+            ToolRow(Icons.Outlined.Cast, "手机投屏", castDetail ?: "将手机画面传到 Next") { castDialog = true }
             ToolRow(Icons.Outlined.FolderOpen, "文件管理", "蓝牙浏览，大文件自动使用 Wi-Fi", onFiles)
             ToolRow(Icons.Outlined.Wallpaper, "开机 Logo", "预览、设置或恢复启动图", onLogo)
             ToolRow(Icons.Outlined.SystemUpdateAlt, "系统更新", "查看固件版本，升级系统和预装组件", onOta)
             ToolRow(Icons.Outlined.Terminal, "无线终端", "通过蓝牙收发 APP 串口", onWirelessTerminal)
             ToolRow(Icons.Outlined.Build, "调试工具", "设备控制、实时日志和诊断采集", onTools)
-            ManagerUpdateRow()
+            ManagerUpdateRow(activity.managerUpdates.updates,
+                allowReminder = !picker && !renameDialog && !castDialog && !NextWireless.busy)
         }
     }
 }
@@ -184,15 +199,15 @@ fun DebugToolsScreen(onBack: () -> Unit, onNetwork: () -> Unit, onBootCapture: (
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             TextButton(enabled = canControl, onClick = {
-                NextWireless.perform("正在读取状态…") { NextWireless.command("power-status"); "设备状态已更新" }
+                NextWireless.performDebug("正在读取状态…") { NextWireless.command("power-status"); "设备状态已更新" }
             }) { Text("更新状态") }
             TextButton(enabled = canControl, onClick = { NextWireless.syncClock() }) { Text("强制校时") }
             if (device != null) TextButton(enabled = canControl, onClick = {
                 NextWireless.disconnect()
-                NextWireless.message = "蓝牙已断开"
-            }) { Text("断开 BLE") }
+                NextWireless.debugStatus.message = "蓝牙已断开"
+            }) { Text("断开连接") }
         }
-        if (NextWireless.message.isNotBlank()) Text(NextWireless.message, style = MaterialTheme.typography.bodySmall)
+        if (NextWireless.debugStatus.message.isNotBlank()) Text(NextWireless.debugStatus.message, style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(16.dp))
         ToolRow(Icons.Outlined.ReceiptLong, "实时日志", "查看 BMC 日志和 APP 串口") {
             if (device == null) picker = true else if (!NextWireless.busy) logs = true
@@ -201,7 +216,7 @@ fun DebugToolsScreen(onBack: () -> Unit, onNetwork: () -> Unit, onBootCapture: (
         ToolRow(Icons.Outlined.Wifi, "网络配置", "配置局域网或验证管理连接", onNetwork)
         var details by remember(device) { mutableStateOf("") }
         ToolRow(Icons.Outlined.Info, "设备信息", "读取 Linux 设备信息") {
-            if (device == null) picker = true else NextWireless.perform("正在读取设备信息…") {
+            if (device == null) picker = true else NextWireless.performDebug("正在读取设备信息…") {
                 details = cc.iccmc.epassnext.wireless.withBleFiles(device) { org.json.JSONObject(it.deviceInfo()).toString(2) }
                 "已读取设备信息"
             }
@@ -211,7 +226,11 @@ fun DebugToolsScreen(onBack: () -> Unit, onNetwork: () -> Unit, onBootCapture: (
 }
 
 @Composable
-internal fun ToolRow(icon: ImageVector, title: String, detail: String, action: () -> Unit) {
+internal fun ToolRow(icon: ImageVector, title: String, detail: String, action: () -> Unit) =
+    ToolRow(icon, title, detail, false, action)
+
+@Composable
+internal fun ToolRow(icon: ImageVector, title: String, detail: String, badge: Boolean, action: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     HorizontalDivider(color = colors.outlineVariant)
     Row(Modifier.fillMaxWidth().clickable(onClick = action).heightIn(min = 58.dp).padding(vertical = 8.dp),
@@ -222,6 +241,7 @@ internal fun ToolRow(icon: ImageVector, title: String, detail: String, action: (
             Text(title, style = MaterialTheme.typography.titleSmall)
             Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
+        if (badge) Badge(containerColor = colors.error)
         Icon(Icons.Outlined.ChevronRight, null, tint = colors.onSurfaceVariant)
     }
 }

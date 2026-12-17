@@ -2,11 +2,46 @@ package cc.iccmc.epassnext.manager
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import cc.iccmc.epassnext.wireless.NextWireless
 import org.junit.Rule
 import org.junit.Test
 
 class WirelessNavigationTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    @Test fun debugReplyStaysOnDebugPage() {
+        val reply = "设备已接受指令 · boot: ESP_OK"
+        val update = "test firmware result"
+        val previous = ui.runOnIdle { NextWireless.debugStatus.message to NextWireless.firmware.message }
+        try {
+            ui.onNodeWithText("调试工具").performScrollTo().performClick()
+            ui.runOnIdle {
+                NextWireless.debugStatus.message = reply
+                NextWireless.firmware.message = update
+            }
+            ui.onNodeWithText(reply).assertExists()
+            ui.onNodeWithText(update).assertDoesNotExist()
+            ui.onNodeWithText("返回").performClick()
+            ui.onNodeWithText("手机投屏").assertExists()
+            ui.onNodeWithText(reply).assertDoesNotExist()
+            ui.onNodeWithText(update).assertDoesNotExist()
+            ui.onNodeWithText("系统更新").performScrollTo().performClick()
+            ui.onNodeWithText(update).assertExists()
+            ui.onNodeWithText(reply).assertDoesNotExist()
+            for (tool in listOf("文件管理", "无线终端")) {
+                ui.onNodeWithText("设备").performClick()
+                ui.onNodeWithText(tool).performScrollTo().performClick()
+                ui.onNodeWithText("选择蓝牙设备").assertExists()
+                ui.onNodeWithText(reply).assertDoesNotExist()
+                ui.onNodeWithText(update).assertDoesNotExist()
+            }
+        } finally {
+            ui.runOnIdle {
+                NextWireless.debugStatus.message = previous.first
+                NextWireless.firmware.message = previous.second
+            }
+        }
+    }
 
     @Test fun deviceToolsAndPackagePagesOfferWirelessConnectionsOnly() {
         ui.onNodeWithText("无线连接").assertIsDisplayed()

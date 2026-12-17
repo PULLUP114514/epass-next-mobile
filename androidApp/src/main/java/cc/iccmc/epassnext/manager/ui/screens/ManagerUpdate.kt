@@ -13,35 +13,25 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import cc.iccmc.epassnext.manager.repository.ManagerRelease
+import cc.iccmc.epassnext.manager.repository.ManagerUpdates
 import cc.iccmc.epassnext.manager.ui.components.formatFileSize
-import kotlinx.coroutines.CancellationException
 import java.security.MessageDigest
 
 @Composable
-internal fun ManagerUpdateRow() {
+internal fun ManagerUpdateRow(updates: ManagerUpdates, allowReminder: Boolean) {
     val context = LocalContext.current
     val installed = remember(context) {
         context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
     }
-    var show by remember { mutableStateOf(false) }
-    ToolRow(Icons.Outlined.SystemUpdate, "管理器更新", "Android · ${installed.versionName}  检查新版本") { show = true }
-    if (!show) return
-
-    var attempt by remember { mutableIntStateOf(0) }
-    var release by remember { mutableStateOf<ManagerRelease?>(null) }
-    var problem by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(attempt) {
-        problem = null
-        try {
-            release = ManagerRelease.fetch(context.packageName)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            problem = e.message ?: "无法检查更新，请稍后重试"
-        }
+    val hint = if (updates.badge) "有新版本" else "检查新版本"
+    ToolRow(Icons.Outlined.SystemUpdate, "管理器更新", "Android · ${installed.versionName}  $hint", updates.badge) {
+        updates.check(manual = true)
     }
-    val latest = release
+    if (!updates.visible || !allowReminder) return
+
+    val latest = updates.release
+    var browserError by remember(latest) { mutableStateOf<String?>(null) }
+    val problem = updates.problem ?: browserError
     val newer = latest?.newerThan(installed.longVersionCode) == true
     val signed = remember(latest) {
         latest != null && installed.signingInfo?.apkContentsSigners?.any {
@@ -50,7 +40,7 @@ internal fun ManagerUpdateRow() {
         } == true
     }
     AlertDialog(
-        onDismissRequest = { show = false },
+        onDismissRequest = { updates.dismiss() },
         title = { Text("管理器更新") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -71,16 +61,21 @@ internal fun ManagerUpdateRow() {
             }
         },
         confirmButton = {
-            if (problem != null && latest == null) TextButton(onClick = { attempt++ }) { Text("重新检查") }
+            if (problem != null && latest == null) TextButton(onClick = { updates.check(manual = true) }) { Text("重新检查") }
             if (latest != null && newer && signed) TextButton(onClick = {
                 try {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(latest.apkUrl)))
-                    show = false
+                    updates.dismiss()
                 } catch (_: android.content.ActivityNotFoundException) {
-                    problem = "无法打开浏览器，请访问 epnext.iccmc.cc/app 下载"
+                    browserError = "无法打开浏览器，请访问 epnext.iccmc.cc/app 下载"
                 }
-            }) { Text("下载更新") }
+            }) { Text("立即更新") }
         },
-        dismissButton = { TextButton(onClick = { show = false }) { Text("关闭") } }
+        dismissButton = {
+            if (newer) {
+                TextButton(onClick = { updates.dismiss(skip = true) }) { Text("跳过此版本") }
+                TextButton(onClick = { updates.dismiss() }) { Text("稍后提醒") }
+            } else TextButton(onClick = { updates.dismiss() }) { Text("关闭") }
+        }
     )
 }

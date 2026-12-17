@@ -80,13 +80,18 @@ object NextWireless {
         private set
     internal var pairingPrompt by mutableStateOf<String?>(null)
         private set
-    internal var message by mutableStateOf("")
+    internal val pairing = OperationStatus()
+    internal val deviceStatus = OperationStatus()
+    internal val debugStatus = OperationStatus()
+    internal val firmware = OperationStatus()
+    internal var castMessage by mutableStateOf("")
+        private set
+    internal var networkMessage by mutableStateOf("")
+        private set
     private var working by mutableStateOf(false)
     private var terminalConnection: NextBle? = null
     internal val busy get() = working || BootCapture.active
     internal var progress by mutableStateOf<OtaProgress?>(null)
-        private set
-    internal var firmwareResult by mutableStateOf<String?>(null)
         private set
     internal var reboot by mutableStateOf<String?>(null)
         private set
@@ -98,35 +103,38 @@ object NextWireless {
         try { return action() } finally { working = false }
     }
 
-    internal fun perform(label: String, action: suspend () -> String) {
+    private fun perform(status: OperationStatus, label: String, action: suspend () -> String) {
         if (busy) return
         working = true
-        firmwareResult = null
-        message = label
         scope.launch {
-            try { message = action() }
-            catch (e: Exception) { message = e.message ?: "设备操作失败" }
-            finally { working = false; progress = null }
+            try { status.run(label, action) }
+            finally {
+                if (status === firmware) progress = null
+                working = false
+            }
         }
     }
 
-    internal fun scan(context: Context) = perform("正在扫描附近的 Next…") {
+    internal fun performDebug(label: String, action: suspend () -> String) =
+        perform(debugStatus, label, action)
+
+    internal fun scan(context: Context) = perform(pairing, "正在扫描附近的 Next…") {
         nearby = emptyList()
         nearby = scanBmcs(context.applicationContext)
         if (nearby.isEmpty()) "没有找到广播中的 ePass Next" else "请选择要管理的设备"
     }
 
-    internal fun connect(context: Context, target: NearbyBmc, qrTicket: ByteArray? = null) = perform("正在建立加密蓝牙会话…") {
+    internal fun connect(context: Context, target: NearbyBmc, qrTicket: ByteArray? = null) = perform(pairing, "正在建立加密蓝牙会话…") {
         connectInternal(context, target, qrTicket)
     }
 
-    internal fun pairFromLink(context: Context, link: String) = perform("正在解析蓝牙配对码并扫描设备…") {
+    internal fun pairFromLink(context: Context, link: String) = perform(pairing, "正在解析蓝牙配对二维码并扫描设备…") {
         val parsed = try {
             PairCode.parse(link)
         } catch (e: IllegalArgumentException) {
             error("无效的配对二维码链接")
         }
-        check(parsed.mode == "ble") { "此二维码不是 BLE 配对码" }
+        check(parsed.mode == "ble") { "请扫描通行证上的蓝牙配对二维码" }
         val ticket = BleCrypto.decodeBase64UrlTicket(parsed.ticket)
         val scanned = scanBmcs(context.applicationContext)
         nearby = scanned
@@ -137,7 +145,7 @@ object NextWireless {
         connectInternal(context, target, ticket, expectedDeviceId = parsed.id)
     }
 
-    internal fun renameDevice(context: Context, alias: String) = perform("正在更新蓝牙别名…") {
+    internal fun renameDevice(context: Context, alias: String) = perform(deviceStatus, "正在更新蓝牙别名…") {
         val trimmed = alias.trim()
         require(trimmed.encodeToByteArray().size <= 32) { "蓝牙别名不能超过 32 字节 UTF-8" }
         val peer = requireNotNull(ble) { "请先连接蓝牙设备" }
@@ -153,7 +161,7 @@ object NextWireless {
         val id = identity?.optString("device_id")?.takeIf { it.isNotBlank() } ?: return
         AndroidKeyStoreBleBondStore(context.applicationContext).delete(id)
         disconnect()
-        message = "已清除本机保存的绑定，下次连接需重新配对"
+        deviceStatus.message = "已清除本机保存的绑定，下次连接需重新配对"
     }
 
     private suspend fun connectInternal(
@@ -173,7 +181,7 @@ object NextWireless {
                     if (castPeer === lost) castJob?.cancel()
                     if (hotspotOwner === lost) clearWifi()
                     leases.revoke(lost)
-                    if (!busy && ble == null) message = "蓝牙已断开"
+                    if (!busy && ble == null) deviceStatus.message = "蓝牙已断开"
                 }
             }
         }
@@ -185,10 +193,10 @@ object NextWireless {
                 qrTicket = qrTicket,
                 expectedDeviceId = expectedDeviceId,
                 onNcCode = { code ->
-                    pairingPrompt = "请核对设备屏幕上的 6 位配对码：${code.substring(0, 3)} ${code.substring(3)}\n并在设备侧键点击「确认配对」"
+                    pairingPrompt = "请核对设备屏幕上的 6 位配对码：${code.substring(0, 3)} ${code.substring(3)}\n一致后，用通行证侧键选择「确认配对」"
                 },
                 onRescueWait = {
-                    pairingPrompt = "设备处于统一齿轮救援态\n请在 15 秒内短按一次设备电源键确认配对"
+                    pairingPrompt = "通行证已进入齿轮救援\n请在 15 秒内短按一次设备电源键确认配对"
                 },
             )
             pairingPrompt = null
@@ -203,14 +211,19 @@ object NextWireless {
                         connection.command("wifi-stop")
                     unfinishedStops.remove(id)
                 } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { cleanup = "；上次热点尚未确认关闭" }
+                catch (_: Exception) { cleanup = "上次热点尚未确认关闭" }
             }
+            deviceStatus.message = ""
+            debugStatus.message = ""
+            firmware.message = ""
+            castMessage = ""
+            networkMessage = cleanup
             identity = device
             deviceAlias = connection.hello?.displayName ?: target.label
             nearby = emptyList()
             battery = describePower(connection.command("power-status"))
             automaticClock = automaticClockMessage { syncWirelessClock(false, connection::command) }
-            return "蓝牙管理已连接$cleanup"
+            return "蓝牙管理已连接"
         } catch (failure: Throwable) {
             pairingPrompt = null
             connection.close()
@@ -242,7 +255,7 @@ object NextWireless {
     internal suspend fun <T> withManagementWifi(context: Context, action: suspend (ManagementHttp) -> T): T {
         val caller = currentCoroutineContext().minusKey(Job)
         return withContext(Dispatchers.Main.immediate) {
-            val selected = requireNotNull(ble) { "请先在设备页选择蓝牙设备" }
+            val selected = requireNotNull(ble) { "请先在「设备」页点「无线连接」" }
             leases.use(selected, { openOperationHotspot(context.applicationContext, selected) }) { http ->
                 check(ble === selected && http.available) { "设备或管理连接已改变" }
                 withContext(caller) { action(http) }
@@ -324,7 +337,7 @@ object NextWireless {
         catch (e: Exception) {
             if (!radio.bound) radio.token?.let { unfinishedStops[radio.id] = radio.mode to it }
             if (ble === peer || disconnecting === peer)
-                message = "设备未确认关闭热点：${e.localizedMessage ?: "蓝牙已断开"}"
+                networkMessage = "设备未确认关闭热点：${e.localizedMessage ?: "蓝牙已断开"}"
         }
     }
 
@@ -413,6 +426,7 @@ object NextWireless {
         }
         val app = activity.applicationContext
         val host = WeakReference(activity)
+        castMessage = ""
         castPeer = selected
         castJob = scope.launch {
             try {
@@ -420,7 +434,7 @@ object NextWireless {
                     "请先打开手机 Wi-Fi，再启动投屏"
                 }
                 withManagementWifi(app) { http ->
-                    message = "正在启动设备端无线副屏…"
+                    castMessage = "正在启动设备端无线副屏…"
                     try {
                         ensureCastReceiver { request ->
                             currentCoroutineContext().ensureActive()
@@ -431,7 +445,7 @@ object NextWireless {
                     catch (e: Exception) {
                         error("请让设备回到主界面并确认固件已更新。\n${e.message}")
                     } finally {
-                        message = ""
+                        castMessage = ""
                     }
                     val session = CastSession()
                     try {
@@ -453,12 +467,12 @@ object NextWireless {
                     }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { message = e.message ?: "投屏连接失败" }
+            catch (e: Exception) { castMessage = e.message ?: "投屏连接失败" }
             finally { castPeer = null }
         }
     }
 
-    internal fun powerAction(command: String) = perform("正在发送设备指令…") {
+    internal fun powerAction(command: String) = performDebug("正在发送设备指令…") {
         require(command in setOf("app-poweroff", "reset", "boot"))
         val peer = requireNotNull(ble) { "请先连接蓝牙" }
         if (castPeer === peer) castJob?.cancelAndJoin()
@@ -470,7 +484,7 @@ object NextWireless {
 
     internal suspend fun materialCapacity(): MaterialCapacity {
         check(!busy && terminalConnection == null) { "设备正在执行其他操作，请稍后查询容量" }
-        val selected = requireNotNull(ble) { "请先连接蓝牙以查询板上可用空间" }
+        val selected = requireNotNull(ble) { "请先连接蓝牙以查询通行证的可用空间" }
         val id = requireNotNull(identity?.optString("device_id")?.takeIf { it.isNotBlank() })
         val reply = selected.command("material-capacity")
         check(ble === selected && identity?.optString("device_id") == id) { "蓝牙设备已改变，请重新预检" }
@@ -515,7 +529,7 @@ object NextWireless {
         BootCapture.start(context.applicationContext, selected, id)
     }
 
-    internal fun syncClock() = perform("正在强制校时…") {
+    internal fun syncClock() = performDebug("正在强制校时…") {
         val activeBle = ble
         val wifi = current
         val result = requireNotNull(syncWirelessClock(true) { request ->
@@ -533,6 +547,7 @@ object NextWireless {
             check(!route.lost.isCompleted) { "连接过程中手机网络已改变" }
             check(ble === peer && identity != null) { "蓝牙设备已改变" }
             clearWifi()
+            networkMessage = ""
             current = http
             hotspotOwner = peer
             linkName = label
@@ -542,7 +557,7 @@ object NextWireless {
                         if (castPeer === peer) castJob?.cancel()
                         clearWifi()
                         leases.revoke(peer, http)
-                        if (!busy && current == null) message = "设备管理网络已断开"
+                        if (!busy && current == null && ble === peer) networkMessage = "设备管理网络已断开"
                     }
                 }
             }
@@ -568,6 +583,9 @@ object NextWireless {
         disconnecting = old
         ble = null
         clearWifi()
+        castMessage = ""
+        networkMessage = ""
+        deviceStatus.message = ""
         identity = null; battery = ""; automaticClock = ""; reboot = null; deviceAlias = ""; pairingPrompt = null
         try {
             if (old != null) {
@@ -582,7 +600,7 @@ object NextWireless {
     }
 
     internal fun ota(context: Context, target: OtaTarget, uri: Uri, preferWifi: Boolean) =
-        perform("正在校验升级文件…") {
+        perform(firmware, "正在校验升级文件…") {
             suspend fun load(t: OtaTarget, file: Uri) = withContext(Dispatchers.IO) {
                 val bytes = readLocal(context, file, t.limit)
                 OtaImage(t, bytes, MessageDigest.getInstance("SHA-256").digest(bytes))
@@ -593,7 +611,7 @@ object NextWireless {
         }
 
     internal fun installRelease(context: Context, device: JSONObject, remote: RepoVersion?, local: Uri?) =
-        perform("正在准备系统更新…") {
+        perform(firmware, "正在准备系统更新…") {
             val peer = requireNotNull(ble)
             check(identity === device) { "设备已改变，请重新检查更新" }
             val catalog = readBleCatalog(device)
@@ -601,17 +619,17 @@ object NextWireless {
                 val tmp = File.createTempFile("firmware-", ".zip", context.cacheDir)
                 try {
                     if (remote != null) {
-                        remote.artifact.downloadTo(tmp) { message = "正在下载系统 ${remote.version} · $it%" }
+                        remote.artifact.downloadTo(tmp) { firmware.message = "正在下载系统 ${remote.version} · $it%" }
                     } else {
                         requireNotNull(context.contentResolver.openInputStream(requireNotNull(local))) { "无法打开 ZIP" }
                             .use { copyReleaseFile(it, tmp) }
                     }
-                    message = "正在校验全部固件…"
+                    firmware.message = "正在校验全部固件…"
                     ReleaseBundle(tmp, catalog).allFirmware(remote)
                 } finally { tmp.delete() }
             }
-            message = "正在连接设备 Wi-Fi…"
-            uploadFirmware(context, peer, images, true, true).also { firmwareResult = it }
+            firmware.message = "正在连接设备 Wi-Fi…"
+            uploadFirmware(context, peer, images, true, true)
         }
 
     private suspend fun uploadFirmware(context: Context, peer: NextBle, images: List<OtaImage>,
@@ -625,7 +643,7 @@ object NextWireless {
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastReport >= 250 || update.received == update.total || update.received == 0) {
                     progress = update
-                    message = "正在更新${update.target.title}"
+                    firmware.message = "正在更新${update.target.title}"
                     lastReport = now
                 }
             }
@@ -642,7 +660,7 @@ object NextWireless {
             reboot = cmd
             return "设备已确认完整镜像并提交，可启动新固件"
         }
-        message = "固件已提交，正在重启…"
+        firmware.message = "固件已提交，正在重启…"
         return try {
             peer.command(cmd)
             "固件已提交，已请求重启。启动后请重新连接检查版本。"
@@ -651,7 +669,7 @@ object NextWireless {
         }
     }
 
-    internal fun bootUpdated() = perform("正在启动新固件…") {
+    internal fun bootUpdated() = perform(firmware, "正在启动新固件…") {
         val cmd = requireNotNull(reboot)
         requireNotNull(ble) { "请先连接完成更新的设备" }.command(cmd)
         reboot = null

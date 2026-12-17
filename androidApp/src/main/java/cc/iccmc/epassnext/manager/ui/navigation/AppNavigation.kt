@@ -63,7 +63,7 @@ fun AppNavigation() {
         if (report != null) lifecycle.withResumed {
             BootCapture.shareHandled()
             try { shareBootDiagnostic(context, report) }
-            catch (e: Exception) { NextWireless.message = e.localizedMessage ?: "无法打开分享窗格，可重试分享" }
+            catch (e: Exception) { BootCapture.shareError = e.localizedMessage ?: "无法打开分享窗格，可重试分享" }
         }
     }
     val blePeer = NextWireless.identity

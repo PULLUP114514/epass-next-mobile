@@ -2,8 +2,6 @@ package cc.iccmc.epassnext.manager.material.pass
 
 import android.content.res.AssetManager
 import java.io.File
-import java.io.InputStream
-import java.util.zip.GZIPInputStream
 
 internal class C8Asset(
     val width: Int,
@@ -30,38 +28,23 @@ internal object C8Assets {
         cached?.let { return it }
         synchronized(this) {
             cached?.let { return it }
-            fun load(name: String): C8Asset =
-                assets.open("$ASSET_DIR/$name").use { raw ->
-                    GZIPInputStream(raw).use { gz -> parseC8(gz.readBytes()) }
-                }
-            return C8AssetSet(
-                akBar = load("ak_bar_2x.c8.gz"),
-                btmLeftBar = load("btm_left_bar_2x.c8.gz"),
-                topLeftRect = load("top_left_rect_2x.c8.gz"),
-                topLeftRhodes = load("top_left_rhodes_2x.c8.gz"),
-                topRightBar = load("top_right_bar_2x.c8.gz"),
-                topRightArrow = load("top_right_arrow_2x.c8.gz"),
-            ).also { cached = it }
+            return loadSet { name ->
+                assets.open("$ASSET_DIR/$name").use { it.readBytes() }
+            }.also { cached = it }
         }
     }
 
-    fun fromDirectory(dir: File): C8AssetSet {
-        fun load(name: String): C8Asset {
-            val file = File(dir, name)
-            val stream: InputStream = file.inputStream()
-            return stream.use { raw ->
-                GZIPInputStream(raw).use { gz -> parseC8(gz.readBytes()) }
-            }
-        }
-        return C8AssetSet(
-            akBar = load("ak_bar_2x.c8.gz"),
-            btmLeftBar = load("btm_left_bar_2x.c8.gz"),
-            topLeftRect = load("top_left_rect_2x.c8.gz"),
-            topLeftRhodes = load("top_left_rhodes_2x.c8.gz"),
-            topRightBar = load("top_right_bar_2x.c8.gz"),
-            topRightArrow = load("top_right_arrow_2x.c8.gz"),
+    fun fromDirectory(dir: File): C8AssetSet = loadSet { File(dir, it).readBytes() }
+
+    private fun loadSet(read: (String) -> ByteArray): C8AssetSet =
+        C8AssetSet(
+            akBar = parseC8(read("ak_bar_2x.c8")),
+            btmLeftBar = parseC8(read("btm_left_bar_2x.c8")),
+            topLeftRect = parseC8(read("top_left_rect_2x.c8")),
+            topLeftRhodes = parseC8(read("top_left_rhodes_2x.c8")),
+            topRightBar = parseC8(read("top_right_bar_2x.c8")),
+            topRightArrow = parseC8(read("top_right_arrow_2x.c8")),
         )
-    }
 
     private fun parseC8(bytes: ByteArray): C8Asset {
         require(

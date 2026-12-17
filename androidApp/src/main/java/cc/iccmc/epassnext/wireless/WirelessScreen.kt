@@ -89,7 +89,7 @@ internal fun BlePicker(initialLink: String? = null, close: () -> Unit) {
             PickerAction.Pair -> {
                 val raw = link
                 if (raw == null) {
-                    error = "请重新扫描配对二维码"
+                    error = "请重新扫描蓝牙配对二维码"
                 } else {
                     picked = true
                     link = null
@@ -103,7 +103,7 @@ internal fun BlePicker(initialLink: String? = null, close: () -> Unit) {
     }
     AlertDialog(onDismissRequest = close, title = { Text("选择蓝牙设备") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (NextWireless.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (NextWireless.pairing.running) LinearProgressIndicator(Modifier.fillMaxWidth())
             NextWireless.pairingPrompt?.let { prompt ->
                 Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
                     Text(prompt, Modifier.fillMaxWidth().padding(12.dp), style = MaterialTheme.typography.bodyMedium)
@@ -126,7 +126,8 @@ internal fun BlePicker(initialLink: String? = null, close: () -> Unit) {
                     Text("$title · ${target.device.address}$signal")
                 }
             }
-            if (error.isNotEmpty() || NextWireless.message.isNotEmpty()) Text(error.ifEmpty { NextWireless.message })
+            val feedback = error.ifEmpty { NextWireless.pairing.message }
+            if (feedback.isNotEmpty()) Text(feedback)
         }
     }, confirmButton = { TextButton(enabled = !NextWireless.busy, onClick = { action = PickerAction.Scan }) { Text("重新扫描") } },
     dismissButton = { TextButton(onClick = close) { Text("关闭") } })
@@ -161,8 +162,6 @@ fun WirelessToolPage(tool: String, back: () -> Unit) {
         }, style = MaterialTheme.typography.headlineSmall)
         if (!session.connected) Button(onClick = { picker = true }) { Text("选择蓝牙设备") }
         if (tool == "boot-diagnostics") BootCaptureControls()
-        if (session.message.isNotBlank()) Text(session.message)
-        if (session.busy && !BootCapture.active) LinearProgressIndicator(Modifier.fillMaxWidth())
     }
 }
 @Composable
@@ -223,7 +222,7 @@ internal fun OtaControls() {
         if (uri != null) { file = uri.toString(); fileName = name(uri) }
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("写入${target.title}？") },
-        text = { Text("${session.identity?.optString("device_id") ?: session.linkName}\n$fileName\n通过 ${if (useWifi) "Wi-Fi" else "BLE"} 写入，请保持设备供电。") },
+        text = { Text("${session.identity?.optString("device_id") ?: session.linkName}\n$fileName\n通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 写入，请保持设备供电。") },
         confirmButton = { TextButton(onClick = {
             confirm = false
             session.ota(context, target, Uri.parse(requireNotNull(file)), useWifi)
@@ -242,10 +241,10 @@ internal fun OtaControls() {
         if (session.connected) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(wifi, { wifi = true }, { Text("Wi-Fi") }, enabled = !session.busy)
-                FilterChip(!wifi, { wifi = false }, { Text("BLE") }, enabled = !session.busy)
+                FilterChip(!wifi, { wifi = false }, { Text("蓝牙") }, enabled = !session.busy)
             }
         }
-        Action("通过 ${if (useWifi) "Wi-Fi" else "BLE"} 升级", file != null) { confirm = true }
+        Action("通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 升级", file != null) { confirm = true }
         if (session.reboot != null) Action("启动新固件") { session.bootUpdated() }
     }
 }

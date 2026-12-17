@@ -31,12 +31,14 @@ internal object BootCapture {
         private set
     var file by mutableStateOf<File?>(null)
         private set
+    var shareError by mutableStateOf("")
     var shareRequest by mutableStateOf<File?>(null)
         private set
 
     fun start(context: Context, ble: NextBle, id: String) {
         if (active) return
         result = ""
+        shareError = ""
         shareRequest = null
         file = null
         bmcBytes = 0

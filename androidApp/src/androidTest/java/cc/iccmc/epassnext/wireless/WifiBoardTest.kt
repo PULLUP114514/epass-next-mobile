@@ -25,7 +25,7 @@ class WifiBoardTest {
                 runBlocking {
                     withContext(Dispatchers.Main) {
                         withTimeout(30000) { while (NextWireless.busy) delay(100) }
-                        check(NextWireless.identity != null) { NextWireless.message }
+                        check(NextWireless.identity != null) { NextWireless.pairing.message }
                     }
                     val context = InstrumentationRegistry.getInstrumentation().targetContext
                     NextWireless.withManagementWifi(context) { http ->
