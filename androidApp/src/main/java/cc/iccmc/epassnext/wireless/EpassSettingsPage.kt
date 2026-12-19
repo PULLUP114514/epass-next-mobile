@@ -68,7 +68,7 @@ internal fun ConnectDevice(message: String) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(message)
-            Button(enabled = !NextWireless.busy, onClick = { picker = true }) { Text("选择蓝牙设备") }
+            Button(shape = MaterialTheme.shapes.small, enabled = !NextWireless.busy, onClick = { picker = true }) { Text("选择蓝牙设备") }
         }
     }
 }

@@ -93,7 +93,7 @@ internal fun BadgeEditor(
                     horizontalArrangement = Arrangement.SpaceBetween) {
                     TextButton(onClick = ::close) { Text("取消") }
                     Text("像素画编辑器", style = MaterialTheme.typography.titleMedium)
-                    Button(enabled = !loading && preview == null, onClick = {
+                    Button(shape = MaterialTheme.shapes.small, enabled = !loading && preview == null, onClick = {
                         // 未改动的预设继续用两字节，避免改变签名容量。
                         onDone(if (original.contentEquals(history.image)) initial else history.image)
                     }) { Text(saveLabel) }

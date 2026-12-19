@@ -32,7 +32,7 @@ internal fun BootCaptureControls() {
             if (phase == null) {
                 Text(if (NextWireless.connected) "开始后，BMC 会复位 APP，同时记录 BMC 日志和 APP 串口。"
                      else "先通过蓝牙连接设备，再采集 BMC 和 APP 的启动日志。")
-                Button(onClick = { NextWireless.startBootCapture(context) },
+                Button(shape = MaterialTheme.shapes.small, onClick = { NextWireless.startBootCapture(context) },
                     enabled = NextWireless.connected && !NextWireless.busy) { Text("诊断采集") }
                 if (BootCapture.result.isNotEmpty()) Text(BootCapture.result)
                 (BootCapture.file ?: previous)?.let { log ->
@@ -50,7 +50,7 @@ internal fun BootCaptureControls() {
                 })
                 Text("BMC  ${BootCapture.bmcBytes} B     APP  ${BootCapture.uartBytes} B",
                     style = MaterialTheme.typography.bodyMedium)
-                Button(onClick = BootCapture::finish, enabled = phase == CapturePhase.Recording) {
+                Button(shape = MaterialTheme.shapes.small, onClick = BootCapture::finish, enabled = phase == CapturePhase.Recording) {
                     Text("完成采集")
                 }
             }

@@ -125,7 +125,7 @@ fun ImageStudio() {
                     Text("${it.colors} 色 · ${it.gzip.size} B" + if (it.block > 1) "\n${it.block} × ${it.block} 像素采样" else "",
                         style = MaterialTheme.typography.bodySmall)
                 }
-                Button({ pick.launch(arrayOf("image/*")) }, enabled = canEdit) { Text(if (photo == null) "导入图片" else "更换图片") }
+                Button(shape = MaterialTheme.shapes.small, onClick = { pick.launch(arrayOf("image/*")) }, enabled = canEdit) { Text(if (photo == null) "导入图片" else "更换图片") }
                 if (photo != null) TextButton(onClick = { cropCandidate = sourceUri }, enabled = canEdit) {
                     Text("重新裁剪")
                 }
@@ -149,15 +149,15 @@ fun ImageStudio() {
                 ""
             }
         }, enabled = canEdit) { Text("查看设备 Logo 状态") }
-        OutlinedButton({
+        OutlinedButton(shape = MaterialTheme.shapes.small, onClick = {
             runJob("正在量化颜色并压缩…") {
                 converted = withContext(Dispatchers.Default) { art.encodeLogo(colors, capacity) }
                 "预览已更新为设备实际使用的索引图"
             }
         }, enabled = canEdit && hasContent && capacity > 0, modifier = Modifier.fillMaxWidth()) { Text("生成开机画面预览") }
-        OutlinedButton({ save.launch("boot-logo.c8.gz") },
+        OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { save.launch("boot-logo.c8.gz") },
             enabled = canEdit && hasContent, modifier = Modifier.fillMaxWidth()) { Text("导出 C8 gzip") }
-        Button({
+        Button(shape = MaterialTheme.shapes.small, onClick = {
             val asset = converted ?: return@Button
             runJob("正在写入并核对 Logo…") {
                 NextWireless.withManagementWifi(context) { device ->

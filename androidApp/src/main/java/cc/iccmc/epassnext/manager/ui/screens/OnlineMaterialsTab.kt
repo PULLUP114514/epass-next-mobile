@@ -75,74 +75,109 @@ internal fun OnlineMaterialsTab(viewModel: MaterialsViewModel, modifier: Modifie
             (tag.isEmpty() || tag in item.badges) && keywords.all { it in item.search }
         }
     }
-    LaunchedEffect(query, tag) { grid.scrollToItem(0) }
+    var previousQuery by rememberSaveable { mutableStateOf(query) }
+    var previousTag by rememberSaveable { mutableStateOf(tag) }
+    LaunchedEffect(query, tag) {
+        if (previousQuery != query || previousTag != tag) grid.scrollToItem(0)
+        previousQuery = query
+        previousTag = tag
+    }
 
-    Column(modifier.background(MaterialTheme.colorScheme.background)) {
-        OutlinedTextField(
-            value = query, onValueChange = { query = it }, singleLine = true,
-            placeholder = { Text("搜索角色、社团或编号", style = MaterialTheme.typography.bodyMedium) },
-            leadingIcon = { Icon(Icons.Default.Search, "搜索素材") },
-            trailingIcon = {
-                if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "清空搜索") }
-                else Text("${visible.size} 套", Modifier.padding(end = 12.dp), fontFamily = LocalDataFont.current,
-                    style = MaterialTheme.typography.labelMedium)
-            },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 12.dp)
-        )
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        failure?.let { message ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(message, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = viewModel::refreshCatalog) { Text("重试") }
+    BoxWithConstraints(modifier.background(MaterialTheme.colorScheme.background)) {
+        val wide = maxWidth >= 480.dp && maxWidth > maxHeight
+        val search: @Composable () -> Unit = {
+            OutlinedTextField(
+                value = query, onValueChange = { query = it }, singleLine = true,
+                placeholder = { Text("搜索角色、社团或编号", style = MaterialTheme.typography.bodyMedium) },
+                leadingIcon = { Icon(Icons.Default.Search, "搜索素材") },
+                trailingIcon = {
+                    if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "清空搜索") }
+                    else Text("${visible.size} 套", Modifier.padding(end = 12.dp), fontFamily = LocalDataFont.current,
+                        style = MaterialTheme.typography.labelMedium)
+                },
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = if (wide) 0.dp else 16.dp)
+            )
+        }
+        val filters: @Composable () -> Unit = {
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(tags, key = { it }) { label ->
+                    FilterChip(selected = tag == label, onClick = { tag = if (tag == label) "" else label },
+                        label = { Text(label.ifEmpty { "全部" }) })
+                }
             }
         }
-        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(tags, key = { it }) { label ->
-                FilterChip(selected = tag == label, onClick = { tag = if (tag == label) "" else label },
-                    label = { Text(label.ifEmpty { "全部" }) })
+        Column(Modifier.fillMaxSize()) {
+            if (wide) {
+                Row(Modifier.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { search() }
+                    Box(Modifier.weight(1f)) { filters() }
+                }
+            } else {
+                Spacer(Modifier.height(12.dp))
+                search()
+                filters()
             }
-        }
-        importing?.let {
-            Text("正在导入  ${it.name}   ${(progress * 100).toInt()}%", Modifier.padding(horizontal = 16.dp))
-            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-        }
-        if (catalog != null && visible.isEmpty()) {
-            Column(Modifier.fillMaxWidth().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("没有匹配的素材")
-                TextButton(onClick = { query = ""; tag = "" }) { Text("清除筛选") }
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            failure?.let { message ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(message, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = viewModel::refreshCatalog) { Text("重试") }
+                }
             }
-        }
-        LazyVerticalGrid(GridCells.Adaptive(146.dp), state = grid, modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            items(visible, key = { it.uuid }) { item ->
-                Surface(shape = MaterialTheme.shapes.medium, onClick = { detail = item.uuid }) {
-                    Column {
-                        Box(Modifier.fillMaxWidth().aspectRatio(9f / 16)) {
-                            Cover(item)
-                            Surface(Modifier.padding(8.dp).align(Alignment.BottomStart),
-                                color = Color(0xD8101722), contentColor = Color.White) {
-                                Text(item.badges.first(), Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    style = MaterialTheme.typography.labelSmall)
-                            }
-                            if (item.uuid in saved) {
-                                Surface(Modifier.padding(8.dp).align(Alignment.TopEnd),
-                                    color = Color(0xDD101722), contentColor = Color.White) {
-                                    Text("已导入", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.labelSmall)
+            importing?.let {
+                Text("正在导入  ${it.name}   ${(progress * 100).toInt()}%", Modifier.padding(horizontal = 16.dp))
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            }
+            if (catalog != null && visible.isEmpty()) {
+                Column(Modifier.fillMaxWidth().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("没有匹配的素材")
+                    TextButton(onClick = { query = ""; tag = "" }) { Text("清除筛选") }
+                }
+            }
+            LazyVerticalGrid(GridCells.Adaptive(if (wide) 240.dp else 146.dp), state = grid, modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(if (wide) 8.dp else 16.dp)) {
+                items(visible, key = { it.uuid }) { item ->
+                    Surface(shape = MaterialTheme.shapes.medium, onClick = { detail = item.uuid }) {
+                        if (wide) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.width(60.dp).aspectRatio(9f / 16)) { Cover(item) }
+                                Column(Modifier.weight(1f).padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(item.name, style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(item.badges.take(2).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(if (item.uuid in saved) "已导入" else formatFileSize(item.bytes),
+                                        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
                                 }
                             }
-                        }
-                        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                            Text(item.name, style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(item.badges[1], Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(formatFileSize(item.bytes),
-                                    fontFamily = LocalDataFont.current,
-                                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+                        } else Column {
+                            Box(Modifier.fillMaxWidth().aspectRatio(9f / 16)) {
+                                Cover(item)
+                                Surface(Modifier.padding(8.dp).align(Alignment.BottomStart),
+                                    color = Color(0xD8101722), contentColor = Color.White) {
+                                    Text(item.badges.first(), Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelSmall)
+                                }
+                                if (item.uuid in saved) {
+                                    Surface(Modifier.padding(8.dp).align(Alignment.TopEnd),
+                                        color = Color(0xDD101722), contentColor = Color.White) {
+                                        Text("已导入", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                            Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                Text(item.name, style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(item.badges[1], Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(formatFileSize(item.bytes),
+                                        fontFamily = LocalDataFont.current,
+                                        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+                                }
                             }
                         }
                     }
@@ -151,33 +186,40 @@ internal fun OnlineMaterialsTab(viewModel: MaterialsViewModel, modifier: Modifie
         }
     }
     catalog?.find { it.uuid == detail }?.let { item ->
-        Dialog(onDismissRequest = { detail = null }) {
-            Surface(shape = MaterialTheme.shapes.large) {
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
-                        Text(item.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleLarge)
-                        IconButton(onClick = { detail = null }) { Icon(Icons.Default.Close, "关闭预览") }
-                    }
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                        Preview(item)
-                        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                            Text(item.badges.joinToString(" · ") + " · v${item.version}", style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary)
-                            Text(item.fields.joinToString(" · ").ifBlank { item.description },
-                                style = MaterialTheme.typography.bodyMedium)
+        Dialog(onDismissRequest = { detail = null },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(Modifier.padding(16.dp).widthIn(max = 760.dp), shape = MaterialTheme.shapes.large) {
+                BoxWithConstraints {
+                    val wide = maxWidth > maxHeight && maxWidth >= 480.dp
+                    Row {
+                        if (wide) Box(Modifier.fillMaxWidth(0.41f)) { Preview(item) }
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
+                                Text(item.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleLarge)
+                                IconButton(onClick = { detail = null }) { Icon(Icons.Default.Close, "关闭预览") }
+                            }
+                            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                                if (!wide) Preview(item)
+                                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                                    Text(item.badges.joinToString(" · ") + " · v${item.version}", style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary)
+                                    Text(item.fields.joinToString(" · ").ifBlank { item.description },
+                                        style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                            val installed = item.uuid in saved
+                            val size = formatFileSize(item.bytes)
+                            val palette = LocalNextPalette.current
+                            Button(shape = MaterialTheme.shapes.small, onClick = { viewModel.importOnline(item); detail = null },
+                                enabled = !installed && importing == null && !viewModel.batch.running,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(palette.action), contentColor = Color(palette.actionText)),
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().heightIn(min = 48.dp)) {
+                                Icon(if (installed) Icons.Default.Check else Icons.Default.Download, null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (installed) "已导入本机" else "导入本机  ·  $size")
+                            }
                         }
-                    }
-                    val installed = item.uuid in saved
-                    val size = formatFileSize(item.bytes)
-                    val palette = LocalNextPalette.current
-                    Button(onClick = { viewModel.importOnline(item); detail = null },
-                        enabled = !installed && importing == null && !viewModel.batch.running,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(palette.action), contentColor = Color(palette.actionText)),
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().heightIn(min = 48.dp)) {
-                        Icon(if (installed) Icons.Default.Check else Icons.Default.Download, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(if (installed) "已导入本机" else "导入本机  ·  $size")
                     }
                 }
             }
@@ -216,7 +258,7 @@ private fun Preview(item: CatalogItem) {
         contentAlignment = Alignment.Center) {
         if (!playing) {
             Cover(item)
-            FilledTonalButton(onClick = { playing = true; failed = false },
+            FilledTonalButton(shape = MaterialTheme.shapes.small, onClick = { playing = true; failed = false },
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
                 Icon(Icons.Default.PlayArrow, null)
                 Text(if (failed) "重试播放" else "播放循环预览")

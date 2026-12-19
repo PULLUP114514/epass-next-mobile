@@ -28,6 +28,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cc.iccmc.epassnext.manager.model.MaterialResolution
 import cc.iccmc.epassnext.manager.ui.components.DispImgCard
+import cc.iccmc.epassnext.manager.ui.components.FloatingError
 import cc.iccmc.epassnext.manager.ui.components.ImageCropDialog
 import cc.iccmc.epassnext.manager.ui.components.TransferProgressIndicator
 import cc.iccmc.epassnext.manager.viewmodel.DispImgViewModel
@@ -70,6 +71,7 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
     }
 
     Scaffold(
+        snackbarHost = { FloatingError(error, viewModel::clearError) },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
@@ -101,19 +103,6 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
-            error?.let { msg ->
-                Snackbar(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    action = {
-                        TextButton(onClick = { viewModel.clearError() }) {
-                            Text("关闭")
-                        }
-                    }
-                ) {
-                    Text(msg)
-                }
-            }
-
             if (!isRemoteAvailable) {
                 Column(
                     modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -123,7 +112,7 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("设备连接", style = MaterialTheme.typography.titleMedium)
                             Text("请通过蓝牙连接通行证。")
-                            Button(onClick = { showBlePicker = true }) { Text("选择蓝牙设备") }
+                            Button(shape = MaterialTheme.shapes.small, onClick = { showBlePicker = true }) { Text("选择蓝牙设备") }
                         }
                     }
                 }
@@ -142,14 +131,14 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                         )
-                        Button(onClick = ::pickImage, enabled = !busy) {
+                        Button(shape = MaterialTheme.shapes.small, onClick = ::pickImage, enabled = !busy) {
                             Text("选择图片裁剪并上传")
                         }
                     }
                 }
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
+                    columns = GridCells.Adaptive(150.dp),
                     contentPadding = PaddingValues(16.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),

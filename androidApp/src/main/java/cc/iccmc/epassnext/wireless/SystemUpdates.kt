@@ -94,7 +94,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
     if (session.firmware.running) return
     if (!connected) {
         Text("连接通行证后自动检查更新")
-        Button(onClick = onConnect, enabled = ready) { Text("连接 ePass") }
+        Button(shape = MaterialTheme.shapes.small, onClick = onConnect, enabled = ready) { Text("连接 ePass") }
     } else if (catalog == null) {
         if (status.isBlank()) Text("正在读取 ePass 版本…")
         else {
@@ -129,7 +129,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
                 Text(latest.description)
                 if (current == null) Text("当前系统未匹配到唯一发布版本，安装可能降级。")
                 val action = if (current == null) "安装线上版本" else "一键升级"
-                Button(modifier = Modifier.fillMaxWidth(), enabled = canInstall, onClick = {
+                Button(shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth(), enabled = canInstall, onClick = {
                     choice = UpdateChoice(latest.version, action, online = latest,
                         warning = if (current == null) "无法判断版本先后，可能降级。" else "")
                 }) { Text(action) }
@@ -148,7 +148,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(version.version, Modifier.weight(1f))
-                        OutlinedButton(enabled = canInstall && version != current, onClick = {
+                        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = canInstall && version != current, onClick = {
                             choice = UpdateChoice(version.version, action, online = version,
                                 warning = if (down || current == null) "旧版系统可能无法读取新版数据，请先备份重要文件。" else "")
                         }) { Text(action) }

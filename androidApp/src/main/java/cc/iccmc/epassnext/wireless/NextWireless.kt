@@ -121,7 +121,11 @@ object NextWireless {
     internal fun scan(context: Context) = perform(pairing, "正在扫描附近的 Next…") {
         nearby = emptyList()
         nearby = scanBmcs(context.applicationContext)
-        if (nearby.isEmpty()) "没有找到广播中的 ePass Next" else "请选择要管理的设备"
+        when {
+            nearby.isEmpty() -> "没有找到广播中的 ePass Next"
+            nearby.none { it.selectable } -> "暂无可连接的设备"
+            else -> "请选择要管理的设备"
+        }
     }
 
     internal fun connect(context: Context, target: NearbyBmc, qrTicket: ByteArray? = null) = perform(pairing, "正在建立加密蓝牙会话…") {
@@ -228,6 +232,7 @@ object NextWireless {
             pairingPrompt = null
             connection.close()
             ble = null; identity = null; deviceAlias = ""
+            if (target.known && failure !is CancellationException) nearby = nearby.withKnownDevices(context)
             throw failure
         }
     }

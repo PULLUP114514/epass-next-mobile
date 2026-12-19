@@ -2,7 +2,6 @@ package cc.iccmc.epassnext.manager.ui.screens
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -85,80 +84,119 @@ fun HomeScreen(
         if (pickForCast && NextWireless.connected) NextWireless.launchManagedCast(activity, castInput)
         pickForCast = false
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-        .padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(width = 4.dp, height = 18.dp).background(Color(palette.action)))
-            Spacer(Modifier.width(8.dp))
-            Text("设备管理", style = MaterialTheme.typography.titleMedium)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val wide = maxWidth >= 540.dp && maxWidth > maxHeight
+        val panelWidth = (maxWidth * 0.36f).coerceIn(280.dp, 380.dp)
+        val columns = if (maxWidth - panelWidth >= 460.dp) 2 else 1
+        val tileHeight = ((maxHeight - 48.dp) / 4).coerceIn(68.dp, 100.dp)
+        val heading: @Composable () -> Unit = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(width = 4.dp, height = 18.dp).background(Color(palette.action)))
+                Spacer(Modifier.width(8.dp))
+                Text("设备管理", style = MaterialTheme.typography.titleMedium)
+            }
         }
-        val shape = CutCornerShape(topStart = 8.dp, bottomEnd = 16.dp)
-        Surface(shape = shape, color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant)) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                val connections = buildList {
-                    if (NextWireless.connected) add("蓝牙")
-                    if (NextWireless.current != null) add("Wi-Fi")
-                }
-                val status = if (connections.isNotEmpty()) connections.joinToString(" · ") + " 已连接"
-                    else "尚未连接设备"
-                DeviceIdentity(palette, status)
-                val deviceMessage = NextWireless.deviceStatus.message
-                if (deviceMessage.isNotBlank()) Text(deviceMessage, style = MaterialTheme.typography.bodySmall)
-                device?.let {
-                    if (NextWireless.deviceAlias.isNotBlank()) {
-                        Text(NextWireless.deviceAlias, style = MaterialTheme.typography.titleMedium)
+        val panel: @Composable (Modifier) -> Unit = { modifier ->
+            Surface(modifier, shape = MaterialTheme.shapes.medium, color = colors.surface,
+                border = BorderStroke(1.dp, colors.outlineVariant)) {
+                Column(Modifier.fillMaxWidth().padding(if (wide) 12.dp else 16.dp)) {
+                    if (wide) heading()
+                    val details = if (wide) Modifier.weight(1f).verticalScroll(rememberScrollState()) else Modifier
+                    Column(details.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
+                        val connections = buildList {
+                            if (NextWireless.connected) add("蓝牙")
+                            if (NextWireless.current != null) add("Wi-Fi")
+                        }
+                        val status = if (connections.isNotEmpty()) connections.joinToString(" · ") + " 已连接"
+                            else "尚未连接设备"
+                        if (wide && device != null) {
+                            Text(status, style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                        } else {
+                            DeviceIdentity(palette, status)
+                        }
+                        val deviceMessage = NextWireless.deviceStatus.message
+                        if (deviceMessage.isNotBlank()) Text(deviceMessage, style = MaterialTheme.typography.bodySmall)
+                        device?.let {
+                            if (NextWireless.deviceAlias.isNotBlank()) {
+                                Text(NextWireless.deviceAlias, style = MaterialTheme.typography.titleMedium)
+                            }
+                            Text(listOf(it.optString("model"), it.optString("platform")).filter { v -> v.isNotBlank() && v != "unknown" }
+                                .joinToString(" · "), style = MaterialTheme.typography.titleSmall)
+                            Text(NextWireless.battery, style = MaterialTheme.typography.bodyMedium)
+                            Text("${it.optString("device_id")} · BMC ${it.optString("bmc_version")}", style = MaterialTheme.typography.bodySmall)
+                            if (NextWireless.automaticClock.isNotBlank()) Text(NextWireless.automaticClock, style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(enabled = !NextWireless.busy, onClick = {
+                                    renameInput = NextWireless.deviceAlias
+                                    renameDialog = true
+                                }) { Text("改名") }
+                                TextButton(enabled = !NextWireless.busy, onClick = {
+                                    NextWireless.forgetLocalBond(activity)
+                                }) { Text("忘记绑定") }
+                            }
+                        }
                     }
-                    Text(listOf(it.optString("model"), it.optString("platform")).filter { v -> v.isNotBlank() && v != "unknown" }
-                        .joinToString(" · "), style = MaterialTheme.typography.titleSmall)
-                    Text(NextWireless.battery, style = MaterialTheme.typography.bodyMedium)
-                    Text("${it.optString("device_id")} · BMC ${it.optString("bmc_version")}", style = MaterialTheme.typography.bodySmall)
-                    if (NextWireless.automaticClock.isNotBlank()) Text(NextWireless.automaticClock, style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(enabled = !NextWireless.busy, onClick = {
-                            renameInput = NextWireless.deviceAlias
-                            renameDialog = true
-                        }) { Text("改名") }
-                        TextButton(enabled = !NextWireless.busy, onClick = {
-                            NextWireless.forgetLocalBond(activity)
-                        }) { Text("忘记绑定") }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                HorizontalDivider(color = colors.outlineVariant)
-                Spacer(Modifier.height(12.dp))
-                Button(onClick = { picker = true }, enabled = !NextWireless.busy,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = MaterialTheme.shapes.medium,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(palette.action), contentColor = Color(palette.actionText))) {
-                    Icon(Icons.Outlined.Bluetooth, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (device == null) "无线连接" else "选择蓝牙设备")
-                }
-                if (device != null) {
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = NextWireless::disconnect,
-                        enabled = !NextWireless.busy,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        shape = MaterialTheme.shapes.medium
-                    ) {
-                        Icon(Icons.Outlined.LinkOff, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("断开连接")
+                    Spacer(Modifier.height(if (wide) 8.dp else 12.dp))
+                    HorizontalDivider(color = colors.outlineVariant)
+                    Spacer(Modifier.height(if (wide) 8.dp else 12.dp))
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { picker = true }, enabled = !NextWireless.busy,
+                            contentPadding = if (wide) PaddingValues(8.dp) else ButtonDefaults.ContentPadding,
+                            modifier = if (wide && device != null) Modifier.weight(1.25f).heightIn(min = 48.dp)
+                                else Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = MaterialTheme.shapes.medium,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(palette.action), contentColor = Color(palette.actionText))) {
+                            Icon(Icons.Outlined.Bluetooth, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (device == null) "无线连接" else "选择蓝牙设备")
+                        }
+                        if (device != null) {
+                            OutlinedButton(
+                                onClick = NextWireless::disconnect,
+                                enabled = !NextWireless.busy,
+                                contentPadding = if (wide) PaddingValues(8.dp) else ButtonDefaults.ContentPadding,
+                                modifier = if (wide) Modifier.weight(1f).heightIn(min = 48.dp)
+                                    else Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                shape = MaterialTheme.shapes.medium
+                            ) {
+                                Icon(Icons.Outlined.LinkOff, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("断开连接")
+                            }
+                        }
                     }
                 }
             }
         }
-        Column {
-            ToolRow(Icons.Outlined.Settings, "ePass 设置", "显示、播放、时间和网络", onSettings)
-            val castDetail = NextWireless.castMessage.takeIf { device != null && it.isNotBlank() }
-            ToolRow(Icons.Outlined.Cast, "手机投屏", castDetail ?: "将手机画面传到 Next") { castDialog = true }
-            ToolRow(Icons.Outlined.FolderOpen, "文件管理", "蓝牙浏览，大文件自动使用 Wi-Fi", onFiles)
-            ToolRow(Icons.Outlined.Wallpaper, "开机 Logo", "预览、设置或恢复启动图", onLogo)
-            ToolRow(Icons.Outlined.SystemUpdateAlt, "系统更新", "查看固件版本，升级系统和预装组件", onOta)
-            ToolRow(Icons.Outlined.Terminal, "无线终端", "通过蓝牙收发 APP 串口", onWirelessTerminal)
-            ToolRow(Icons.Outlined.Build, "调试工具", "设备控制、实时日志和诊断采集", onTools)
-            ManagerUpdateRow(activity.managerUpdates.updates,
-                allowReminder = !picker && !renameDialog && !castDialog && !NextWireless.busy)
+        val tools: @Composable () -> Unit = {
+            FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = if (wide) columns else 1,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(if (wide) 8.dp else 0.dp)) {
+                val tile = if (wide) Modifier.weight(1f).heightIn(min = tileHeight) else null
+                ToolRow(Icons.Outlined.Settings, "ePass 设置", "显示、播放、时间和网络", tile = tile, action = onSettings)
+                val castDetail = NextWireless.castMessage.takeIf { device != null && it.isNotBlank() }
+                ToolRow(Icons.Outlined.Cast, "手机投屏", castDetail ?: "将手机画面传到 Next", tile = tile) { castDialog = true }
+                ToolRow(Icons.Outlined.FolderOpen, "文件管理", "蓝牙浏览，大文件自动使用 Wi-Fi", tile = tile, action = onFiles)
+                ToolRow(Icons.Outlined.Wallpaper, "开机 Logo", "预览、设置或恢复启动图", tile = tile, action = onLogo)
+                ToolRow(Icons.Outlined.SystemUpdateAlt, "系统更新", "查看固件版本，升级系统和预装组件", tile = tile, action = onOta)
+                ToolRow(Icons.Outlined.Terminal, "无线终端", "通过蓝牙收发 APP 串口", tile = tile, action = onWirelessTerminal)
+                ToolRow(Icons.Outlined.Build, "调试工具", "设备控制、实时日志和诊断采集", tile = tile, action = onTools)
+                ManagerUpdateRow(activity.managerUpdates.updates, tile = tile,
+                    allowReminder = !picker && !renameDialog && !castDialog && !NextWireless.busy)
+            }
+        }
+        if (wide) {
+            Row(Modifier.fillMaxSize().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                panel(Modifier.width(panelWidth).fillMaxHeight())
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { tools() }
+            }
+        } else {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                heading()
+                panel(Modifier.fillMaxWidth())
+                tools()
+            }
         }
     }
 }
@@ -189,12 +227,16 @@ fun DebugToolsScreen(onBack: () -> Unit, onNetwork: () -> Unit, onBootCapture: (
             Text("调试工具", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
             TextButton(onClick = onBack) { Text("返回") }
         }
-        if (device == null) OutlinedButton(onClick = { picker = true }) { Text("选择蓝牙设备") }
+        if (device == null) OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { picker = true }) {
+            Text("选择蓝牙设备")
+        }
         Text("设备控制", style = MaterialTheme.typography.titleMedium)
         val canControl = device != null && !NextWireless.busy
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf("关机" to "app-poweroff", "重启" to "reset", "正常启动" to "boot").forEach { pair ->
-                OutlinedButton(onClick = { power = pair }, enabled = canControl) { Text(pair.first) }
+                OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { power = pair }, enabled = canControl) {
+                    Text(pair.first)
+                }
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -212,8 +254,8 @@ fun DebugToolsScreen(onBack: () -> Unit, onNetwork: () -> Unit, onBootCapture: (
         ToolRow(Icons.Outlined.ReceiptLong, "实时日志", "查看 BMC 日志和 APP 串口") {
             if (device == null) picker = true else if (!NextWireless.busy) logs = true
         }
-        ToolRow(Icons.Outlined.Assignment, "诊断采集", "复位 APP 并记录双路启动日志", onBootCapture)
-        ToolRow(Icons.Outlined.Wifi, "网络配置", "配置局域网或验证管理连接", onNetwork)
+        ToolRow(Icons.Outlined.Assignment, "诊断采集", "复位 APP 并记录双路启动日志", action = onBootCapture)
+        ToolRow(Icons.Outlined.Wifi, "网络配置", "配置局域网或验证管理连接", action = onNetwork)
         var details by remember(device) { mutableStateOf("") }
         ToolRow(Icons.Outlined.Info, "设备信息", "读取 Linux 设备信息") {
             if (device == null) picker = true else NextWireless.performDebug("正在读取设备信息…") {
@@ -226,12 +268,24 @@ fun DebugToolsScreen(onBack: () -> Unit, onNetwork: () -> Unit, onBootCapture: (
 }
 
 @Composable
-internal fun ToolRow(icon: ImageVector, title: String, detail: String, action: () -> Unit) =
-    ToolRow(icon, title, detail, false, action)
-
-@Composable
-internal fun ToolRow(icon: ImageVector, title: String, detail: String, badge: Boolean, action: () -> Unit) {
+internal fun ToolRow(icon: ImageVector, title: String, detail: String, badge: Boolean = false,
+    tile: Modifier? = null, action: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    if (tile != null) {
+        Column(tile.background(colors.surface).clickable(onClick = action)
+            .padding(horizontal = 9.dp, vertical = 8.dp), verticalArrangement = Arrangement.Center) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, null, Modifier.size(20.dp), tint = colors.primary)
+                Spacer(Modifier.width(8.dp))
+                Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                if (badge) Badge(containerColor = colors.error)
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+        return
+    }
     HorizontalDivider(color = colors.outlineVariant)
     Row(Modifier.fillMaxWidth().clickable(onClick = action).heightIn(min = 58.dp).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {

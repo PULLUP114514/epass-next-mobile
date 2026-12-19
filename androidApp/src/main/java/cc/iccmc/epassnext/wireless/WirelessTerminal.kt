@@ -277,7 +277,7 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     terminalKeys.forEach { (label, value) ->
-                        OutlinedButton(onClick = { send(value) }, enabled = ready,
+                        OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { send(value) }, enabled = ready,
                             contentPadding = PaddingValues(horizontal = 10.dp)) { Text(label) }
                     }
                 }

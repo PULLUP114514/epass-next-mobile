@@ -19,7 +19,7 @@ class WifiBoardTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 val adapter = activity.getSystemService(BluetoothManager::class.java).adapter
-                NextWireless.connect(activity, NearbyBmc(adapter.getRemoteDevice(address!!), "ePass", null))
+                NextWireless.connect(activity, NearbyBmc(adapter.getRemoteDevice(address!!), "ePass", null, connectable = true))
             }
             try {
                 runBlocking {

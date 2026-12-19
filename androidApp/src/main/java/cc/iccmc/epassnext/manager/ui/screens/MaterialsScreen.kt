@@ -7,8 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -112,42 +111,64 @@ fun MaterialsScreen(
         }
     }
 
+    val config = androidx.compose.ui.platform.LocalConfiguration.current
+    val wide = config.screenWidthDp >= 640 && config.screenWidthDp > config.screenHeightDp
+    val tabBar: @Composable () -> Unit = {
+        PrimaryTabRow(selectedTabIndex = tabs.indexOf(selectedTab).coerceAtLeast(0)) {
+            tabs.forEach { tab ->
+                Tab(
+                    selected = selectedTab == tab,
+                    onClick = { selectedTab = tab },
+                    text = { Text(tab.label) }
+                )
+            }
+        }
+    }
     Scaffold(
+        snackbarHost = { FloatingError(error, viewModel::clearError) },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopAppBar(
-                title = { Text("素材管理") },
-                windowInsets = WindowInsets(0, 0, 0, 0),
-                actions = {
-                    if (selectedTab == MaterialTab.Remote) TextButton(onClick = viewModel::rescanDevice,
-                        enabled = !isLoading && !batch.running) { Text("重扫") }
-                    TextButton(onClick = onCreateMaterial) {
-                        Text("新建")
-                    }
-                    TextButton(onClick = {
-                        importLauncher.launch(
-                            arrayOf(
-                                "application/zip",
-                                "application/x-zip-compressed",
-                                "application/x-zip",
-                                "application/octet-stream",
-                                "*/*"
-                            )
-                        )
-                    }) {
-                        Text("导入")
-                    }
-                    IconButton(onClick = {
-                        if (selectedTab == MaterialTab.Online) viewModel.refreshCatalog()
-                        else viewModel.refreshLocal()
-                        if (selectedTab != MaterialTab.Online && isRemoteAvailable) {
-                            viewModel.refreshRemote()
-                        }
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新")
-                    }
+            val actions: @Composable RowScope.() -> Unit = {
+                if (selectedTab == MaterialTab.Remote) TextButton(onClick = viewModel::rescanDevice,
+                    enabled = !isLoading && !batch.running) { Text("重扫") }
+                TextButton(onClick = onCreateMaterial) {
+                    Text("新建")
                 }
-            )
+                TextButton(onClick = {
+                    importLauncher.launch(
+                        arrayOf(
+                            "application/zip",
+                            "application/x-zip-compressed",
+                            "application/x-zip",
+                            "application/octet-stream",
+                            "*/*"
+                        )
+                    )
+                }) {
+                    Text("导入")
+                }
+                IconButton(onClick = {
+                    if (selectedTab == MaterialTab.Online) viewModel.refreshCatalog()
+                    else viewModel.refreshLocal()
+                    if (selectedTab != MaterialTab.Online && isRemoteAvailable) {
+                        viewModel.refreshRemote()
+                    }
+                }) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新")
+                }
+            }
+            if (wide) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { tabBar() }
+                    actions()
+                }
+            } else {
+                TopAppBar(
+                    title = { Text("素材管理") },
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                    actions = actions
+                )
+            }
         }
     ) { padding ->
         Column(
@@ -182,31 +203,8 @@ fun MaterialsScreen(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
-            // Error snackbar
-            error?.let { msg ->
-                Snackbar(
-                    action = {
-                        TextButton(onClick = { viewModel.clearError() }) {
-                            Text("关闭")
-                        }
-                    }
-                ) {
-                    Text(msg)
-                }
-            }
+            if (!wide) tabBar()
 
-            // Tabs
-            PrimaryTabRow(selectedTabIndex = tabs.indexOf(selectedTab).coerceAtLeast(0)) {
-                tabs.forEach { tab ->
-                    Tab(
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
-                        text = { Text(tab.label) }
-                    )
-                }
-            }
-
-            // Content
             if (selectedTab == MaterialTab.Local && batch.selecting)
                 MaterialSelection(batch, localMaterials, ::sendSelection)
             when (selectedTab) {
@@ -279,11 +277,13 @@ internal fun LocalMaterialList(
         return
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(288.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (!batch.selecting) item {
+        if (!batch.selecting) item(span = { GridItemSpan(maxLineSpan) }) {
             Text("长按素材可多选发送", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -382,8 +382,10 @@ private fun RemoteMaterialList(
         return
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(288.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         items(materials, key = { it.listKey }) { remote ->
