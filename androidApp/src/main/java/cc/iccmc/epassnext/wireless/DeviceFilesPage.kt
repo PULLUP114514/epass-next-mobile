@@ -8,6 +8,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.viewmodel.compose.viewModel
 import cc.iccmc.epassnext.manager.repository.safeName
 import java.io.File
 import java.io.RandomAccessFile
@@ -75,12 +76,23 @@ private suspend fun <T> transferFile(context: Context, peer: JSONObject, size: L
 
 @Composable
 fun DeviceFilesPage() {
+    // Keep the picker registered even if the device disconnects while saving.
+    val downloads = viewModel<DeviceDownloads>()
+    val resolver = LocalContext.current.contentResolver
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri == null) downloads.finish(null)
+        else downloads.finish { requireNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入目标文件" } }
+    }
     val peer = NextWireless.identity
-    if (peer == null) {
-        ConnectDevice("通过蓝牙连接通行证后即可浏览文件。")
+    if (!NextWireless.connected || peer == null) {
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("文件管理", style = MaterialTheme.typography.headlineSmall)
+            ConnectDevice("通过蓝牙连接通行证后即可浏览文件。")
+            if (downloads.status.value.isNotEmpty()) Text(downloads.status.value)
+        }
         return
     }
-    key(peer) { FilesBrowser(peer) }
+    key(peer) { FilesBrowser(peer, downloads) { exporter.launch(it) } }
 }
 
 internal fun validDevicePath(value: String) = value == "/" ||
@@ -99,7 +111,7 @@ internal fun folderNameError(parent: String, name: String): String? = when {
 }
 
 @Composable
-private fun FilesBrowser(peer: JSONObject) {
+private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDestination: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var path by rememberSaveable { mutableStateOf("/root") }
@@ -116,9 +128,10 @@ private fun FilesBrowser(peer: JSONObject) {
     var loading by remember(path, retry, cursor) { mutableStateOf(true) }
     var transferring by remember { mutableStateOf(false) }
     var fraction by remember { mutableStateOf<Float?>(null) }
-    val busy = loading || transferring || NextWireless.busy
+    val busy = loading || transferring || downloads.saving || NextWireless.busy
     var error by remember(path, retry, cursor) { mutableStateOf("") }
-    var status by remember(path) { mutableStateOf("") }
+    var status by downloads.status
+    DisposableEffect(path) { onDispose { if (!downloads.saving) status = "" } }
     var upload by rememberSaveable { mutableStateOf<Uri?>(null) }
     var destination by rememberSaveable { mutableStateOf("") }
     var jump by rememberSaveable { mutableStateOf<String?>(null) }
@@ -174,25 +187,24 @@ private fun FilesBrowser(peer: JSONObject) {
             ""
         }
     }
-    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri != null) transfer {
-            val source = path
-            val size = withBleFiles(peer) { it.stat(source) }.also { require(it.regular) }.size
-            val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
-            status = "正在通过 $link 下载…"
+    fun download(source: String) = transfer {
+        val size = withBleFiles(peer) { it.stat(source) }.also { require(it.regular) }.size
+        val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
+        status = "正在通过 $link 下载…"
+        stageDownload(context.cacheDir, size, receive = { stream ->
             transferFile(context, peer, size) { files ->
-                requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { stream ->
-                    var done = 0L
-                    files.readTo(source, size) {
-                        stream.write(it)
-                        done += it.size
-                        fraction = fileTransferFraction(done, size)
-                        status = "$link · 已下载 $done / $size B"
-                    }
+                var done = 0L
+                files.readTo(source, size) {
+                    stream.write(it)
+                    done += it.size
+                    fraction = fileTransferFraction(done, size)
+                    status = "$link · 已下载 $done / $size B"
                 }
             }
-            "已下载 $size B"
+        }) { file ->
+            downloads.choose(file, size) { chooseDestination(source.substringAfterLast('/')) }
         }
+        ""
     }
     upload?.let { uri ->
         val target = destination
@@ -274,15 +286,15 @@ private fun FilesBrowser(peer: JSONObject) {
             IconButton(enabled = !busy && (stat?.regular == true || stat?.directory == true),
                 onClick = { importer.launch(arrayOf("*/*")) }) { Icon(Icons.Default.Upload, "上传") }
             if (stat?.regular == true) IconButton(enabled = !busy, onClick = {
-                exporter.launch(path.substringAfterLast('/'))
+                download(path)
             }) { Icon(Icons.Default.Download, "下载") }
         }
-        PathBar(path, !transferring, { path = it }, { jump = path })
+        PathBar(path, !transferring && !downloads.saving, { path = it }, { jump = path })
         HorizontalDivider()
         val progress = fraction
         if (progress != null) {
             LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-        } else if (loading || transferring) LinearProgressIndicator(Modifier.fillMaxWidth())
+        } else if (loading || transferring || downloads.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
         if (readError.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
