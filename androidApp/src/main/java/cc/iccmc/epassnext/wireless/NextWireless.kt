@@ -510,12 +510,12 @@ object NextWireless {
         return reply
     }
 
-    internal suspend fun monitorTerminal(ready: () -> Unit, consume: (ByteArray) -> Unit) {
+    internal suspend fun monitorTerminal(ready: () -> Unit, onOverrun: (Long) -> Unit, consume: (ByteArray) -> Unit) {
         check(!busy && terminalConnection == null) { "请先完成当前设备操作" }
         val selected = requireNotNull(ble) { "蓝牙未连接" }
         terminalConnection = selected
         try {
-            selected.monitorUart(ready, consume)
+            selected.monitorUart(ready, onOverrun, consume)
         } finally {
             if (terminalConnection === selected) terminalConnection = null
         }

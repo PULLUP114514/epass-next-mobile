@@ -339,6 +339,7 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
     var output by remember { mutableStateOf(buffer.snapshot()) }
     var inputCount by remember { mutableIntStateOf(0) }
     var message by remember { mutableStateOf("正在订阅 APP 串口…") }
+    var lostBytes by remember { mutableLongStateOf(0L) }
     var direct by remember { mutableStateOf(false) }
     var follow by remember { mutableStateOf(true) }
     var command by remember { mutableStateOf("") }
@@ -358,7 +359,10 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                     }
                 }
                 try {
-                    NextWireless.monitorTerminal(ready = { ready = true; message = "" }) { bytes ->
+                    NextWireless.monitorTerminal(
+                        ready = { ready = true; message = "" },
+                        onOverrun = { lostBytes = it },
+                    ) { bytes ->
                         buffer.append(bytes)
                         redraw.trySend(Unit)
                     }
@@ -404,6 +408,10 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                 }
                 if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
                 else if (ready && output.text.isEmpty()) Text("按回车向设备请求提示符。", style = MaterialTheme.typography.bodySmall)
+                if (lostBytes > 0) Text(
+                    "BMC 串口缓冲区已覆盖 ${lostBytes} 字节，输出可能不完整。请分段或限速重试。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                )
                 Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
                     TerminalOutput(output, ready && activeDevice === initialDevice, inputCount, follow)
                 }
