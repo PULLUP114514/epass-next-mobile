@@ -79,4 +79,33 @@ class TerminalDirectInputTest {
         }
         assertEquals(listOf("a"), sent)
     }
+
+    @Test fun burstAcrossFramesDoesNotResetTheEditorUntilIdle() {
+        val command = "echo 9273x"
+        command.forEach { c -> edit { commitText(c.toString(), 1) } }
+        assertEquals(command, sent.joinToString(""))
+        edit { assertEquals(command, getTextBeforeCursor(command.length, 0).toString()) }
+        ui.mainClock.advanceTimeBy(600)
+        edit { assertEquals("\u200b\u200b", getTextBeforeCursor(command.length, 0).toString()) }
+        edit { commitText(command, 1) }
+        assertEquals(command.repeat(2), sent.joinToString(""))
+    }
+
+    @Test fun idleWhileComposingNeverSendsTheCandidate() {
+        edit { commitText("a", 1) }
+        edit { setComposingText("ni", 1) }
+        ui.mainClock.advanceTimeBy(600)
+        assertEquals(listOf("a"), sent)
+        edit { commitText("你", 1) }
+        assertEquals(listOf("a", "你"), sent)
+    }
+
+    @Test fun retypingInTheSameFrameIsNotFilteredOut() {
+        edit { commitText("x", 1) }
+        edit {
+            deleteSurroundingText(1, 0)
+            commitText("x", 1)
+        }
+        assertEquals(listOf("x", "\u007f", "x"), sent)
+    }
 }
