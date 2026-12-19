@@ -2,6 +2,8 @@ package cc.iccmc.epassnext.wireless
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -10,12 +12,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
@@ -26,6 +34,13 @@ import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
+internal data class TerminalSnapshot(
+    val text: String,
+    val cursorOffset: Int,
+    val extraColumns: Int = 0,
+    val cursorVisible: Boolean = true,
+)
+
 internal class TerminalBuffer(private val rows: Int = 240, private val columns: Int = 320) {
     private val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE)
         .onUnmappableCharacter(CodingErrorAction.REPLACE)
@@ -33,6 +48,7 @@ internal class TerminalBuffer(private val rows: Int = 240, private val columns: 
     private val lines = ArrayDeque<MutableList<Int>>().apply { add(mutableListOf()) }
     private var row = 0
     private var column = 0
+    private var cursorVisible = true
     private var savedRow = 0
     private var savedColumn = 0
     private enum class Escape { Plain, Esc, Csi, Osc, OscEsc, Charset }
@@ -60,8 +76,20 @@ internal class TerminalBuffer(private val rows: Int = 240, private val columns: 
         decoder.reset()
     }
 
-    @Synchronized fun snapshot(): String = lines.joinToString("\n") { line ->
-        buildString { line.forEach(::appendCodePoint) }
+    @Synchronized fun snapshot(): TerminalSnapshot {
+        // A full line wraps only on the next printable character.
+        val cursorColumn = column.coerceAtMost(columns - 1)
+        var offset = 0
+        val text = buildString {
+            lines.forEachIndexed { index, line ->
+                if (index > 0) append('\n')
+                val start = length
+                line.forEach(::appendCodePoint)
+                // Terminal columns index code points, Compose indexes UTF-16 units.
+                if (index == row) offset = offsetByCodePoints(start, minOf(cursorColumn, line.size))
+            }
+        }
+        return TerminalSnapshot(text, offset, (cursorColumn - lines[row].size).coerceAtLeast(0), cursorVisible)
     }
 
     private fun nextLine() {
@@ -88,6 +116,12 @@ internal class TerminalBuffer(private val rows: Int = 240, private val columns: 
     }
 
     private fun csi(final: Char) {
+        if (parameters.startsWith('?')) {
+            if ((final == 'h' || final == 'l') && "25" in parameters.substring(1).split(';')) {
+                cursorVisible = final == 'h'
+            }
+            return
+        }
         val values = parameters.split(';').map { it.take(6).toIntOrNull() ?: 0 }
         val value = values.first()
         val distance = value.coerceAtLeast(1)
@@ -143,7 +177,7 @@ internal class TerminalBuffer(private val rows: Int = 240, private val columns: 
                     '(', ')' -> Escape.Charset
                     '7' -> { saveCursor(); Escape.Plain }
                     '8' -> { restoreCursor(); Escape.Plain }
-                    'c' -> { clearScreen(); Escape.Plain }
+                    'c' -> { clearScreen(); cursorVisible = true; Escape.Plain }
                     else -> Escape.Plain
                 }
             }
@@ -166,6 +200,42 @@ internal class TerminalBuffer(private val rows: Int = 240, private val columns: 
     private fun restoreCursor() {
         row = savedRow.coerceAtMost(lines.lastIndex)
         column = savedColumn
+    }
+}
+
+internal class TerminalInput {
+    // Two invisible characters allow two soft backspaces in one frame. Mark the
+    // reset value so BasicTextField forwards a plain edit that restores the same
+    // text and cursor, e.g. when the IME cancels composition before a redraw.
+    private val empty = TextFieldValue(buildAnnotatedString {
+        append("\u200b\u200b")
+        addStringAnnotation("terminal", "placeholder", 0, length)
+    }, TextRange(2))
+    private var committed = empty.text
+
+    // Even empty -> empty must schedule a frame to acknowledge the editor reset.
+    var value by mutableStateOf(empty, neverEqualPolicy())
+        private set
+
+    fun onChange(changed: TextFieldValue): String {
+        if (changed.composition != null) {
+            value = changed
+            return ""
+        }
+        // Multiple IME callbacks can describe the same edit before Compose applies empty.
+        val before = committed
+        val after = changed.text
+        if (after == before && value.composition == null) return ""
+        value = empty
+        committed = after
+        if (after.startsWith(before)) return after.drop(before.length)
+        val start = before.commonPrefixWith(after).length
+        val suffix = before.drop(start).commonSuffixWith(after.drop(start))
+        return after.substring(start, after.length - suffix.length).ifEmpty { "\u007f" }
+    }
+
+    fun onApplied() {
+        if (value.composition == null) committed = empty.text
     }
 }
 
@@ -193,6 +263,57 @@ private fun rawKey(event: KeyEvent): String? {
     }
 }
 
+private fun TerminalSnapshot.cursorRect(layout: TextLayoutResult, cellWidth: Float): Rect {
+    if (cursorOffset < text.length && text[cursorOffset] != '\n') {
+        val glyph = layout.getBoundingBox(cursorOffset)
+        if (glyph.width > 0f) return glyph
+    }
+    val caret = layout.getCursorRect(cursorOffset)
+    val left = caret.left + extraColumns * cellWidth
+    return Rect(left, caret.top, left + cellWidth, caret.bottom)
+}
+
+@Composable
+internal fun TerminalOutput(output: TerminalSnapshot, connected: Boolean, inputCount: Int, follow: Boolean) {
+    val enabled = connected && output.cursorVisible
+    var lit by remember(enabled, inputCount) { mutableStateOf(enabled) }
+    LaunchedEffect(enabled, inputCount) {
+        while (enabled) {
+            delay(500)
+            lit = !lit
+        }
+    }
+
+    val scroll = rememberScrollState()
+    val reveal = remember { BringIntoViewRequester() }
+    val style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+    val cellWidth = rememberTextMeasurer().measure("0", style).getBoundingBox(0).width
+    val endSpace = with(LocalDensity.current) { (cellWidth * (output.extraColumns + 1)).toDp() }
+    val color = LocalContentColor.current.copy(alpha = 0.48f)
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val cursor by remember(output, cellWidth) {
+        derivedStateOf {
+            layout?.takeIf { it.layoutInput.text.text == output.text }?.let { output.cursorRect(it, cellWidth) }
+        }
+    }
+    LaunchedEffect(follow, scroll.maxValue, enabled, cursor) {
+        if (follow) {
+            if (enabled && cursor != null) reveal.bringIntoView(cursor)
+            else scroll.scrollTo(scroll.maxValue)
+        }
+    }
+
+    SelectionContainer {
+        Text(output.text, Modifier.fillMaxSize().verticalScroll(scroll).horizontalScroll(rememberScrollState())
+            .padding(8.dp).bringIntoViewRequester(reveal).drawWithContent {
+                drawContent()
+                // Read the blink state only during drawing, leaving text and selection intact.
+                if (lit) cursor?.let { drawRect(color, it.topLeft, it.size) }
+            }.padding(end = endSpace),
+            style = style, softWrap = false, onTextLayout = { layout = it })
+    }
+}
+
 @Composable
 fun WirelessTerminalPage(onDismiss: () -> Unit) {
     val initialDevice = remember { NextWireless.identity }
@@ -201,12 +322,12 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
     val redraw = remember { Channel<Unit>(Channel.CONFLATED) }
     val outgoing = remember { Channel<ByteArray>(64) }
     var ready by remember { mutableStateOf(false) }
-    var output by remember { mutableStateOf("") }
+    var output by remember { mutableStateOf(buffer.snapshot()) }
+    var inputCount by remember { mutableIntStateOf(0) }
     var message by remember { mutableStateOf("正在订阅 APP 串口…") }
     var direct by remember { mutableStateOf(false) }
     var follow by remember { mutableStateOf(true) }
     var command by remember { mutableStateOf("") }
-    val scroll = rememberScrollState()
 
     LaunchedEffect(activeDevice) {
         if (initialDevice == null || activeDevice !== initialDevice) {
@@ -249,7 +370,6 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
         }
     }
     DisposableEffect(Unit) { onDispose { outgoing.close(); redraw.close() } }
-    LaunchedEffect(follow, scroll.maxValue) { if (follow) scroll.scrollTo(scroll.maxValue) }
 
     fun send(value: String): Boolean {
         if (!ready || initialDevice == null || NextWireless.identity !== initialDevice) return false
@@ -258,6 +378,7 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
             message = "发送队列已满或文本过长，请稍后分段发送"
             return false
         }
+        inputCount++
         return true
     }
 
@@ -268,12 +389,9 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                     TextButton(onClick = onDismiss) { Text("关闭") }
                 }
                 if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
-                else if (ready && output.isEmpty()) Text("按回车向设备请求提示符。", style = MaterialTheme.typography.bodySmall)
+                else if (ready && output.text.isEmpty()) Text("按回车向设备请求提示符。", style = MaterialTheme.typography.bodySmall)
                 Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
-                    SelectionContainer {
-                        Text(output, Modifier.fillMaxSize().verticalScroll(scroll).horizontalScroll(rememberScrollState()).padding(8.dp),
-                            fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, softWrap = false)
-                    }
+                    TerminalOutput(output, ready && activeDevice === initialDevice, inputCount, follow)
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     terminalKeys.forEach { (label, value) ->
@@ -288,22 +406,20 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                     FilterChip(selected = follow, onClick = { follow = !follow }, label = { Text("跟随输出") })
                 }
                 if (direct) {
-                    val empty = remember { TextFieldValue("\u200b", TextRange(1)) }
-                    var composing by remember { mutableStateOf(empty) }
-                    OutlinedTextField(composing, onValueChange = { changed ->
-                        if (changed.composition != null) composing = changed else {
-                            val input = if (changed.text.isEmpty()) "\u007f" else changed.text.removePrefix("\u200b")
-                            if (input.isNotEmpty()) send(input)
-                            composing = empty
-                        }
+                    val input = remember { TerminalInput() }
+                    OutlinedTextField(input.value, onValueChange = { changed ->
+                        val text = input.onChange(changed)
+                        if (changed.composition != null) inputCount++
+                        if (text.isNotEmpty()) send(text)
                     }, enabled = ready, modifier = Modifier.fillMaxWidth().onPreviewKeyEvent {
                         rawKey(it)?.let(::send) ?: false
                     }, singleLine = true, label = { Text("逐字发送至设备") },
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { send("\r") }))
+                    SideEffect { input.onApplied() }
                 } else {
                     fun submit() { if (send(command + "\r")) command = "" }
-                    OutlinedTextField(command, { command = it }, modifier = Modifier.fillMaxWidth()
+                    OutlinedTextField(command, { command = it; inputCount++ }, modifier = Modifier.fillMaxWidth()
                         .onPreviewKeyEvent { event ->
                             if (event.type == KeyEventType.KeyDown && event.key in listOf(Key.Enter, Key.NumPadEnter)) {
                                 submit(); true
