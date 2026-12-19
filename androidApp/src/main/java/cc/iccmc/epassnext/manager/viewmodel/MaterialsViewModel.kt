@@ -338,6 +338,8 @@ class MaterialsViewModel(
         return localStore.getIconFile(info)
     }
 
+    internal fun localLoopFile(info: MaterialInfo): File? = localStore.getLoopFile(info)
+
     class Factory(
         private val application: Application
     ) : ViewModelProvider.Factory {

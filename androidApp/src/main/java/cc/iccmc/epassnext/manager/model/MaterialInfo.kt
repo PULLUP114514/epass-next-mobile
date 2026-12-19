@@ -7,7 +7,8 @@ data class MaterialInfo(
     val screen: String,
     val iconRelativePath: String?,
     val files: List<MaterialFile> = emptyList(),
-    val installedBytes: Long? = null
+    val installedBytes: Long? = null,
+    val loopRelativePath: String? = null,
 ) {
     val bytes: Long? get() = installedBytes ?: files.takeIf { it.isNotEmpty() }?.sumOf { it.size }
 }

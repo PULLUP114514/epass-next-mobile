@@ -29,7 +29,6 @@ class MaterialSendTest {
                 materials, model,
                 sendSelection = { sends.add(model.batch.items.single().uuid to model.batch.storage) },
                 exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) {},
-                onPreview = {}
             )
         }
     }
