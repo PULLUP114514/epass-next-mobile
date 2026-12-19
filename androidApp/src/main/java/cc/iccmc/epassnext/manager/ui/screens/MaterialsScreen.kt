@@ -1,11 +1,9 @@
 package cc.iccmc.epassnext.manager.ui.screens
 
 import android.content.Intent
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.rememberScrollState
@@ -20,8 +18,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,7 +64,6 @@ fun MaterialsScreen(
     BackHandler(enabled = selectedTab == MaterialTab.Local && batch.selecting && !batch.running && !pickForSend) {
         batch.leaveSelection()
     }
-    var previewMaterial by remember { mutableStateOf<MaterialInfo?>(null) }
 
     val tabs = remember(isRemoteAvailable) {
         buildList {
@@ -212,8 +207,7 @@ fun MaterialsScreen(
                     materials = localMaterials,
                     viewModel = viewModel,
                     sendSelection = ::sendSelection,
-                    exportLauncher = exportLauncher,
-                    onPreview = { previewMaterial = it }
+                    exportLauncher = exportLauncher
                 )
                 MaterialTab.Remote -> RemoteMaterialList(
                     materials = remoteMaterials,
@@ -229,14 +223,6 @@ fun MaterialsScreen(
             }
         }
     }
-
-    // Preview dialog
-    previewMaterial?.let { info ->
-        MaterialPreviewDialog(
-            info = info,
-            onDismiss = { previewMaterial = null }
-        )
-    }
 }
 
 @Composable
@@ -245,9 +231,20 @@ internal fun LocalMaterialList(
     viewModel: MaterialsViewModel,
     sendSelection: () -> Unit,
     exportLauncher: androidx.activity.result.ActivityResultLauncher<String>,
-    onPreview: (MaterialInfo) -> Unit
 ) {
     val batch = viewModel.batch
+    var previewUuid by rememberSaveable { mutableStateOf<String?>(null) }
+    var fileInfoUuid by rememberSaveable { mutableStateOf<String?>(null) }
+    previewUuid?.let { uuid ->
+        materials.firstOrNull { it.uuid == uuid }?.let { info ->
+            LocalMaterialPreviewDialog(info, viewModel) { previewUuid = null }
+        }
+    }
+    fileInfoUuid?.let { uuid ->
+        materials.firstOrNull { it.uuid == uuid }?.let { info ->
+            MaterialFileInfoDialog(info) { fileInfoUuid = null }
+        }
+    }
     var pendingSendUuid by rememberSaveable { mutableStateOf<String?>(null) }
     pendingSendUuid?.let { uuid ->
         materials.firstOrNull { it.uuid == uuid }?.let { info ->
@@ -291,7 +288,8 @@ internal fun LocalMaterialList(
             val item = batch.items.firstOrNull { it.uuid == info.uuid }
             val menuItems = buildList {
                 add(MaterialMenuItem("发送到设备") { pendingSendUuid = info.uuid })
-                add(MaterialMenuItem("预览") { onPreview(info) })
+                add(MaterialMenuItem("预览") { previewUuid = info.uuid })
+                add(MaterialMenuItem("文件信息") { fileInfoUuid = info.uuid })
                 add(
                     MaterialMenuItem("导出 zip") {
                         pendingExportUuid = info.uuid
@@ -312,7 +310,7 @@ internal fun LocalMaterialList(
                 menuItems = menuItems,
                 checked = if (batch.selecting) item != null else null,
                 interactionEnabled = !batch.selecting || batch.canEditSelection,
-                onClick = { if (batch.selecting) batch.select(info) else onPreview(info) },
+                onClick = { if (batch.selecting) batch.select(info) else previewUuid = info.uuid },
                 onLongClick = { if (batch.selecting) batch.select(info) else batch.startSelection(info) },
                 badges = listOfNotNull(when {
                     !batch.selecting || item == null -> null
@@ -408,24 +406,24 @@ private fun RemoteMaterialList(
 }
 
 @Composable
-private fun MaterialPreviewDialog(
+private fun MaterialFileInfoDialog(
     info: MaterialInfo,
     onDismiss: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss) {
         Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp)) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
                 Text(
                     text = info.name,
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 
-                PreviewRow("UUID", info.uuid)
-                PreviewRow("描述", info.description)
-                PreviewRow("屏幕", info.screen)
+                FileInfoRow("UUID", info.uuid)
+                FileInfoRow("描述", info.description)
+                FileInfoRow("屏幕", info.screen)
                 if (info.iconRelativePath != null) {
-                    PreviewRow("图标", info.iconRelativePath)
+                    FileInfoRow("图标", info.iconRelativePath)
                 }
 
                 if (info.files.isNotEmpty()) {
@@ -456,7 +454,7 @@ private fun MaterialPreviewDialog(
 }
 
 @Composable
-private fun PreviewRow(label: String, value: String) {
+private fun FileInfoRow(label: String, value: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()

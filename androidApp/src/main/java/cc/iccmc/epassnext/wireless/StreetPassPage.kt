@@ -11,6 +11,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
@@ -164,6 +166,25 @@ private fun CardEditor(original: PassCard, library: BadgeLibrary, onDismiss: () 
         })
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StreetPassScaffold(
+    actions: @Composable RowScope.() -> Unit = {},
+    content: @Composable (PaddingValues) -> Unit
+) {
+    Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            TopAppBar(
+                title = { Text("擦身通信") },
+                windowInsets = WindowInsets(0, 0, 0, 0),
+                actions = actions
+            )
+        },
+        content = content
+    )
+}
+
 @Composable
 internal fun StreetPassPage() {
     val peer = NextWireless.identity
@@ -171,20 +192,23 @@ internal fun StreetPassPage() {
     if (peer == null) {
         var open by rememberSaveable { mutableStateOf(false) }
         if (open) BadgePicker(library, onDismiss = { open = false })
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("擦身通信", style = MaterialTheme.typography.headlineMedium)
-            Section("徽章库") {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val preview = library.badges.take(4).map { it.image }
-                        .ifEmpty { listOf(0, 3, 12, 14).map(::presetBadge) }
-                    preview.forEach { BadgeImage(it, Modifier.size(48.dp)) }
+        StreetPassScaffold { padding ->
+            Column(
+                Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Section("徽章库") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val preview = library.badges.take(4).map { it.image }
+                            .ifEmpty { listOf(0, 3, 12, 14).map(::presetBadge) }
+                        preview.forEach { BadgeImage(it, Modifier.size(48.dp)) }
+                    }
+                    Text("本机 ${library.badges.size} 枚 · 预设 ${badgePresets.size} 枚", style = MaterialTheme.typography.bodyMedium)
+                    Button(shape = MaterialTheme.shapes.small, onClick = { open = true }, modifier = Modifier.fillMaxWidth()) { Text("打开徽章库") }
                 }
-                Text("本机 ${library.badges.size} 枚 · 预设 ${badgePresets.size} 枚", style = MaterialTheme.typography.bodyMedium)
-                Button(shape = MaterialTheme.shapes.small, onClick = { open = true }, modifier = Modifier.fillMaxWidth()) { Text("打开徽章库") }
+                ConnectDevice("连接通行证后可从徽章库选图、编辑名片、设置广播方式和查看擦身名册。")
+                Text("名片由附近的通行证离线交换，无需手机保持连接。", style = MaterialTheme.typography.bodySmall)
             }
-            ConnectDevice("连接通行证后可从徽章库选图、编辑名片、设置广播方式和查看擦身名册。")
-            Text("名片由附近的通行证离线交换，无需手机保持连接。", style = MaterialTheme.typography.bodySmall)
         }
     } else key(peer) {
         val pass = remember(peer) { StreetPass { deviceCommand(peer, it) } }
@@ -280,73 +304,78 @@ internal fun ConnectedStreetPass(pass: StreetPass, library: BadgeLibrary = remem
         notice = false
         if (accepted) request { status = pass.setEnabled(true, confirm = true) }
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("擦身通信", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
-                TextButton(onClick = { openLibrary = true }) { Text("徽章库") }
-                TextButton(enabled = enabled, onClick = ::refresh) { Text("刷新") }
-            }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+    StreetPassScaffold(actions = {
+        TextButton(onClick = { openLibrary = true }) { Text("徽章库") }
+        IconButton(enabled = enabled, onClick = ::refresh) {
+            Icon(Icons.Default.Refresh, contentDescription = "刷新")
         }
-        status?.let { current ->
-            item {
-                Row(Modifier.fillMaxWidth().toggleable(current.enabled, enabled = enabled, role = Role.Switch) { on ->
-                    request {
-                        if (on && !pass.status().confirmed) notice = true
-                        else status = pass.setEnabled(on)
-                    }
-                }, verticalAlignment = Alignment.CenterVertically) {
-                    Text("擦身总开关", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    Switch(checked = current.enabled, onCheckedChange = null, enabled = enabled)
-                }
+    }) { padding ->
+        LazyColumn(
+            Modifier.padding(padding).fillMaxSize(),
+            contentPadding = PaddingValues(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (busy || error.isNotEmpty()) item {
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
             }
-            item {
-                Section("我的名片") {
-                    card?.let { CardPreview(it) }
-                    Button(shape = MaterialTheme.shapes.small, enabled = enabled && (!current.configured || card != null), onClick = { editing = true }) {
-                        Text(if (current.configured) "编辑名片" else "制作名片")
+            status?.let { current ->
+                item {
+                    Row(Modifier.fillMaxWidth().toggleable(current.enabled, enabled = enabled, role = Role.Switch) { on ->
+                        request {
+                            if (on && !pass.status().confirmed) notice = true
+                            else status = pass.setEnabled(on)
+                        }
+                    }, verticalAlignment = Alignment.CenterVertically) {
+                        Text("擦身总开关", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        Switch(checked = current.enabled, onCheckedChange = null, enabled = enabled)
                     }
                 }
-            }
-            item {
-                Section("广播策略") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("awake" to "仅开机", "auto" to "自动").forEach { (mode, title) ->
-                            FilterChip(current.mode == mode, { request { status = pass.mode(mode) } },
-                                label = { Text(title) }, enabled = enabled)
+                item {
+                    Section("我的名片") {
+                        card?.let { CardPreview(it) }
+                        Button(shape = MaterialTheme.shapes.small, enabled = enabled && (!current.configured || card != null), onClick = { editing = true }) {
+                            Text(if (current.configured) "编辑名片" else "制作名片")
                         }
                     }
-                    Text(when {
-                        !current.enabled -> "已关闭擦身广播与接收。修改策略或写入名片不会自动开启。"
-                        !current.configured -> "已开启，写入名片后开始交换。"
-                        current.mode == "auto" -> "关机后最多继续擦身 24 小时，电量过低时停止。"
-                        else -> "仅在通行证开机时交换名片。"
-                    }, style = MaterialTheme.typography.bodySmall)
-                    if (current.configured && current.enabled) {
-                        Text(if (current.radio in setOf("L1", "L2")) "正在广播 · ${current.radio}" else "当前暂停广播",
-                            color = MaterialTheme.colorScheme.primary)
+                }
+                item {
+                    Section("广播策略") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("awake" to "仅开机", "auto" to "自动").forEach { (mode, title) ->
+                                FilterChip(current.mode == mode, { request { status = pass.mode(mode) } },
+                                    label = { Text(title) }, enabled = enabled)
+                            }
+                        }
+                        Text(when {
+                            !current.enabled -> "已关闭擦身广播与接收。修改策略或写入名片不会自动开启。"
+                            !current.configured -> "已开启，写入名片后开始交换。"
+                            current.mode == "auto" -> "关机后最多继续擦身 24 小时，电量过低时停止。"
+                            else -> "仅在通行证开机时交换名片。"
+                        }, style = MaterialTheme.typography.bodySmall)
+                        if (current.configured && current.enabled) {
+                            Text(if (current.radio in setOf("L1", "L2")) "正在广播 · ${current.radio}" else "当前暂停广播",
+                                color = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
-            }
-            item {
-                Text("擦身名册 · ${inbox.size}", style = MaterialTheme.typography.titleLarge)
-                if (current.unread > 0) Text("还有 ${current.unread} 条记录待通行证同步，请稍后刷新。")
-                if (inboxError.isNotEmpty()) Text(inboxError, color = MaterialTheme.colorScheme.error)
-                else if (!busy && inbox.isEmpty()) Text("暂无名片，靠近其他开启擦身的通行证即可交换。")
-            }
-            items(inbox, key = { it.card.id }) { record ->
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CardPreview(record.card)
-                        val date = if (record.time in 1..0xffffffffL) Instant.ofEpochSecond(record.time)
-                            .atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")) else "时间未知"
-                        Text("$date · ${record.count} 次 · ${record.signal} dBm", style = MaterialTheme.typography.bodySmall)
-                        val saved = library.find(record.card.icon)
-                        TextButton(enabled = saved == null && library.readable, onClick = { collect = record.card.icon }) {
-                            Text(if (saved == null) "保存到徽章库" else "已收藏 · ${saved.name}")
+                item {
+                    Text("擦身名册 · ${inbox.size}", style = MaterialTheme.typography.titleLarge)
+                    if (current.unread > 0) Text("还有 ${current.unread} 条记录待通行证同步，请稍后刷新。")
+                    if (inboxError.isNotEmpty()) Text(inboxError, color = MaterialTheme.colorScheme.error)
+                    else if (!busy && inbox.isEmpty()) Text("暂无名片，靠近其他开启擦身的通行证即可交换。")
+                }
+                items(inbox, key = { it.card.id }) { record ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CardPreview(record.card)
+                            val date = if (record.time in 1..0xffffffffL) Instant.ofEpochSecond(record.time)
+                                .atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")) else "时间未知"
+                            Text("$date · ${record.count} 次 · ${record.signal} dBm", style = MaterialTheme.typography.bodySmall)
+                            val saved = library.find(record.card.icon)
+                            TextButton(enabled = saved == null && library.readable, onClick = { collect = record.card.icon }) {
+                                Text(if (saved == null) "保存到徽章库" else "已收藏 · ${saved.name}")
+                            }
                         }
                     }
                 }

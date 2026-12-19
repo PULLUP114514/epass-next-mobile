@@ -2,17 +2,15 @@ package cc.iccmc.epassnext.manager.ui.screens
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import cc.iccmc.epassnext.manager.ui.components.formatFileSize
 import android.util.LruCache
-import androidx.annotation.OptIn as AndroidOptIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -23,19 +21,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.media3.common.MediaItem
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import cc.iccmc.epassnext.manager.material.CatalogItem
 import cc.iccmc.epassnext.manager.material.OnlineCatalog
 import cc.iccmc.epassnext.manager.ui.theme.LocalDataFont
@@ -186,42 +173,24 @@ internal fun OnlineMaterialsTab(viewModel: MaterialsViewModel, modifier: Modifie
         }
     }
     catalog?.find { it.uuid == detail }?.let { item ->
-        Dialog(onDismissRequest = { detail = null },
-            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.padding(16.dp).widthIn(max = 760.dp), shape = MaterialTheme.shapes.large) {
-                BoxWithConstraints {
-                    val wide = maxWidth > maxHeight && maxWidth >= 480.dp
-                    Row {
-                        if (wide) Box(Modifier.fillMaxWidth(0.41f)) { Preview(item) }
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
-                                Text(item.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.titleLarge)
-                                IconButton(onClick = { detail = null }) { Icon(Icons.Default.Close, "关闭预览") }
-                            }
-                            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                                if (!wide) Preview(item)
-                                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                                    Text(item.badges.joinToString(" · ") + " · v${item.version}", style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary)
-                                    Text(item.fields.joinToString(" · ").ifBlank { item.description },
-                                        style = MaterialTheme.typography.bodyMedium)
-                                }
-                            }
-                            val installed = item.uuid in saved
-                            val size = formatFileSize(item.bytes)
-                            val palette = LocalNextPalette.current
-                            Button(shape = MaterialTheme.shapes.small, onClick = { viewModel.importOnline(item); detail = null },
-                                enabled = !installed && importing == null && !viewModel.batch.running,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(palette.action), contentColor = Color(palette.actionText)),
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().heightIn(min = 48.dp)) {
-                                Icon(if (installed) Icons.Default.Check else Icons.Default.Download, null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(if (installed) "已导入本机" else "导入本机  ·  $size")
-                            }
-                        }
-                    }
-                }
+        MaterialPreviewDialog(
+            name = item.name,
+            subtitle = item.badges.joinToString(" · ") + " · v${item.version}",
+            description = item.fields.joinToString(" · ").ifBlank { item.description },
+            video = Uri.parse(item.preview),
+            cover = { Cover(item) },
+            onDismiss = { detail = null }
+        ) {
+            val installed = item.uuid in saved
+            val size = formatFileSize(item.bytes)
+            val palette = LocalNextPalette.current
+            Button(shape = MaterialTheme.shapes.small, onClick = { viewModel.importOnline(item); detail = null },
+                enabled = !installed && importing == null && !viewModel.batch.running,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(palette.action), contentColor = Color(palette.actionText)),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().heightIn(min = 48.dp)) {
+                Icon(if (installed) Icons.Default.Check else Icons.Default.Download, null)
+                Spacer(Modifier.width(8.dp))
+                Text(if (installed) "已导入本机" else "导入本机  ·  $size")
             }
         }
     }
@@ -244,53 +213,5 @@ private fun Cover(item: CatalogItem) {
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
         bitmap?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
         if (failed) IconButton(onClick = { retry++ }) { Icon(Icons.Default.Refresh, "重试封面") }
-    }
-}
-
-@AndroidOptIn(UnstableApi::class)
-@Composable
-private fun Preview(item: CatalogItem) {
-    var playing by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    val context = LocalContext.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    Box(Modifier.fillMaxWidth().height(400.dp).background(Color.Black),
-        contentAlignment = Alignment.Center) {
-        if (!playing) {
-            Cover(item)
-            FilledTonalButton(shape = MaterialTheme.shapes.small, onClick = { playing = true; failed = false },
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
-                Icon(Icons.Default.PlayArrow, null)
-                Text(if (failed) "重试播放" else "播放循环预览")
-            }
-        } else {
-            val player = remember(item.preview) {
-                ExoPlayer.Builder(context).build().apply {
-                    volume = 0f
-                    repeatMode = Player.REPEAT_MODE_ONE
-                    addListener(object : Player.Listener {
-                        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                            failed = true
-                            playing = false
-                        }
-                    })
-                    setMediaItem(MediaItem.fromUri(item.preview))
-                    prepare()
-                    play()
-                }
-            }
-            DisposableEffect(player, lifecycle) {
-                val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_PAUSE) player.pause()
-                }
-                lifecycle.addObserver(observer)
-                onDispose { lifecycle.removeObserver(observer); player.release() }
-            }
-            AndroidView(factory = { ctx -> PlayerView(ctx).apply { this.player = player } },
-                modifier = Modifier.fillMaxSize())
-            FilledIconButton(onClick = { playing = false }, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
-                Icon(Icons.Default.Image, "返回封面")
-            }
-        }
     }
 }

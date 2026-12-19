@@ -31,7 +31,8 @@ object EpConfig {
             name = name,
             description = description,
             screen = screen,
-            iconRelativePath = icon
+            iconRelativePath = icon,
+            loopRelativePath = obj.optJSONObject("loop")?.optString("file")?.ifBlank { null },
         )
     }
 

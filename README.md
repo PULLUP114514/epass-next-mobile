@@ -90,7 +90,7 @@ python3 tools/android_manifest.py "$SIGNED_APK" "$OUTPUT" --changelog "$CHANGELO
 
 「素材 → 在线」用 Compose 直接读取 [Next 素材清单](https://epmanifest.iccmc.cc/operators/next/manifest.json)。可搜索姓名、编号、学校与社团，按作品、原版、高清重制、AI动态和入场动画筛选。卡片显示 ZIP 下载大小。点封面查看资料和循环预览，点「导入本机」校验大小、SHA-256 和 UUID 后保存，同一 UUID 不重复导入。
 
-本机素材显示解包后所有文件的总大小，多选时汇总。通行证列表读取设备索引中的大小。新素材使用 epconfig v3，设备索引与播放器需同时支持 v3。
+在「素材 → 本机」点素材卡片或「⋮ → 预览」会自动静音循环播放本地视频，点「返回封面」可查看静图。点「⋮ → 文件信息」查看 UUID、描述、屏幕规格和文件列表。本机素材显示解包后所有文件的总大小，多选时汇总。通行证列表读取设备索引中的大小。新素材使用 epconfig v3，设备索引与播放器需同时支持 v3。
 
 ### 素材压制
 

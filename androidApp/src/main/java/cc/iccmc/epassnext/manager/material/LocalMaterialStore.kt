@@ -3,7 +3,9 @@ package cc.iccmc.epassnext.manager.material
 import android.content.Context
 import cc.iccmc.epassnext.manager.model.MaterialInfo
 import cc.iccmc.epassnext.manager.repository.safeName
+import cc.iccmc.epassnext.manager.repository.safeRelativePath
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.sync.Mutex
@@ -76,26 +78,19 @@ class LocalMaterialStore(context: Context) {
             ?: emptyList()
     }
 
-    fun getIconFile(info: MaterialInfo): File? {
-        val dir = File(root, info.uuid)
-        if (!dir.exists()) return null
-
-        info.iconRelativePath?.let { iconPath ->
-            val iconFile = File(dir, iconPath)
-            val basePath = dir.canonicalPath
-            val iconFilePath = iconFile.canonicalPath
-            if (iconFilePath.startsWith("$basePath${File.separator}") && iconFile.isFile) {
-                return iconFile
-            }
-        }
-
-        // Look for icon.png or icon.jpg as fallback
-        val iconPng = File(dir, "icon.png")
-        if (iconPng.exists()) return iconPng
-        val iconJpg = File(dir, "icon.jpg")
-        if (iconJpg.exists()) return iconJpg
-        return null
+    private fun asset(info: MaterialInfo, path: String): File? {
+        if (!safeName(info.uuid) || !safeRelativePath(path)) return null
+        val dir = materialDir(info.uuid)
+        val file = File(dir, path)
+        return try {
+            file.takeIf { it.isFile && it.length() > 0 && it.canonicalFile.startsWith(dir.canonicalFile) }
+        } catch (_: IOException) { null }
     }
+
+    fun getIconFile(info: MaterialInfo): File? =
+        info.iconRelativePath?.let { asset(info, it) } ?: asset(info, "icon.png") ?: asset(info, "icon.jpg")
+
+    fun getLoopFile(info: MaterialInfo): File? = asset(info, info.loopRelativePath ?: "loop.mp4")
 
     fun materialDir(uuid: String): File = File(root, uuid)
 
