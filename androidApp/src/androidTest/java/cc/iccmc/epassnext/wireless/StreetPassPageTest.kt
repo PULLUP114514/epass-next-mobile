@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -11,6 +12,34 @@ import org.junit.Test
 
 class StreetPassPageTest {
     @get:Rule val ui = createComposeRule()
+
+    @Test fun refreshIconReloadsInboxAndIsDisabledUntilComplete() {
+        val pass = StreetPass { command ->
+            assertEquals("ble-pass-status", command)
+            """{"mode":"auto","configured":false,"enabled":false,"confirmed":false,"peer_id":"","rf":"off","unread":0}"""
+        }
+        val finish = CompletableDeferred<Unit>()
+        var reads = 0
+        ui.setContent {
+            MaterialTheme {
+                ConnectedStreetPass(pass) {
+                    reads++
+                    if (reads > 1) finish.await()
+                    emptyList()
+                }
+            }
+        }
+        ui.onNodeWithText("擦身通信").assertIsDisplayed()
+        ui.onNodeWithText("刷新").assertDoesNotExist()
+        val refresh = ui.onNodeWithContentDescription("刷新")
+        refresh.assertIsDisplayed().assertIsEnabled().performClick()
+        refresh.assertIsNotEnabled()
+        ui.runOnIdle {
+            assertEquals(2, reads)
+            finish.complete(Unit)
+        }
+        refresh.assertIsEnabled()
+    }
 
     @Test fun firstActivationCanBeCancelledAndOnlyNeedsConfirmationOnce() {
         val card = PassCard(newPassId(), "测试", "", byteArrayOf(0, 0))
