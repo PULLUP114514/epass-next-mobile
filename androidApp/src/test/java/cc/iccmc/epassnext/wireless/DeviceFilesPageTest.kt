@@ -41,6 +41,14 @@ class DeviceFilesPageTest {
             assertNull(parseFileOffset(value, 17))
     }
 
+    @Test fun hexOffsetsRejectSignsAfterThePrefix() {
+        for (value in listOf("0x+10000", "0X+f", "0x-0", "0X-00"))
+            assertNull(value, parseFileOffset(value, 65537))
+        assertEquals(65536L, parseFileOffset("0x10000", 65537))
+        assertEquals(65535L, parseFileOffset(" 0XfFff ", 65537))
+        assertEquals(0L, parseFileOffset("0x0", 1))
+    }
+
     @Test fun hexRowsAlignPrintableAndPartialBytes() {
         val data = byteArrayOf(0, 32, 65, -1, 126, 127)
         assertEquals("00000600  00 20 41 ff  . A.", hexRow(data, 0, 4, 1536, 8))

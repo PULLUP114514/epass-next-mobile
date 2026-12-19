@@ -483,9 +483,11 @@ private fun DirectoryList(
     }
 }
 
+private val hexOffsetPattern = Regex("0[xX][0-9a-fA-F]+")
+
 internal fun parseFileOffset(input: String, size: Long): Long? {
     val value = input.trim()
-    val offset = if (value.startsWith("0x", ignoreCase = true)) value.drop(2).toLongOrNull(16)
+    val offset = if (hexOffsetPattern.matches(value)) value.drop(2).toLongOrNull(16)
         else value.toLongOrNull()
     return offset?.takeIf { it in 0 until size }
 }
