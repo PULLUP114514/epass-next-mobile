@@ -39,13 +39,13 @@ internal fun MaterialSelection(batch: MaterialBatch, materials: List<MaterialInf
                 } else Text(batch.storage.displayLabel, style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.weight(1f))
                 if (batch.phase == BatchPhase.Sending) {
-                    OutlinedButton(onClick = batch::pauseAfterItem, enabled = !batch.pauseRequested) {
+                    OutlinedButton(shape = MaterialTheme.shapes.small, onClick = batch::pauseAfterItem, enabled = !batch.pauseRequested) {
                         Text(if (batch.pauseRequested) "即将暂停" else "传完此项后暂停")
                     }
                 } else if (!batch.running && batch.needsRefresh) {
-                    Button(onClick = batch::retryRefresh) { Text("重试提交索引") }
+                    Button(shape = MaterialTheme.shapes.small, onClick = batch::retryRefresh) { Text("重试提交索引") }
                 } else if (!batch.running && (batch.remaining > 0 || batch.canEditSelection)) {
-                    Button(onClick = send, enabled = batch.remaining > 0) {
+                    Button(shape = MaterialTheme.shapes.small, onClick = send, enabled = batch.remaining > 0) {
                         Text(if (batch.phase == BatchPhase.Finished && batch.remaining > 0) "重试剩余项" else "发送")
                     }
                 }

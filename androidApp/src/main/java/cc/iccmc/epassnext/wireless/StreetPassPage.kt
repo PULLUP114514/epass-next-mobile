@@ -204,7 +204,7 @@ internal fun StreetPassPage() {
                         preview.forEach { BadgeImage(it, Modifier.size(48.dp)) }
                     }
                     Text("本机 ${library.badges.size} 枚 · 预设 ${badgePresets.size} 枚", style = MaterialTheme.typography.bodyMedium)
-                    Button(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) { Text("打开徽章库") }
+                    Button(shape = MaterialTheme.shapes.small, onClick = { open = true }, modifier = Modifier.fillMaxWidth()) { Text("打开徽章库") }
                 }
                 ConnectDevice("连接通行证后可从徽章库选图、编辑名片、设置广播方式和查看擦身名册。")
                 Text("名片由附近的通行证离线交换，无需手机保持连接。", style = MaterialTheme.typography.bodySmall)
@@ -334,7 +334,7 @@ internal fun ConnectedStreetPass(pass: StreetPass, library: BadgeLibrary = remem
                 item {
                     Section("我的名片") {
                         card?.let { CardPreview(it) }
-                        Button(enabled = enabled && (!current.configured || card != null), onClick = { editing = true }) {
+                        Button(shape = MaterialTheme.shapes.small, enabled = enabled && (!current.configured || card != null), onClick = { editing = true }) {
                             Text(if (current.configured) "编辑名片" else "制作名片")
                         }
                     }

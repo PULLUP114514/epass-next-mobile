@@ -8,6 +8,22 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class BleSecurityTest {
+    @Test fun pickerRequiresConnectableAndAnAuthenticationPath() {
+        assertFalse(canSelectDevice(false, true, true, true))
+        assertFalse(canSelectDevice(true, false, false, false))
+        assertTrue(canSelectDevice(true, true, false, false))
+        assertTrue(canSelectDevice(true, false, true, false))
+        assertTrue(canSelectDevice(true, false, false, true))
+    }
+
+    @Test fun pickerChecksManagementAddressAndAdvertisedSuffix() {
+        val bond = BleBondRecord("02000000abcd", ByteArray(0), ByteArray(0), lastAddress = "AA:BB:CC:DD:EE:FF")
+        assertTrue(bond.matchesScan("aa:bb:cc:dd:ee:ff", "ABCD"))
+        assertTrue(bond.matchesScan(bond.lastAddress, null))
+        assertFalse(bond.matchesScan(bond.lastAddress, "1234"))
+        assertFalse(bond.matchesScan("AA:BB:CC:DD:EE:01", "abcd"))
+    }
+
     private class MockBmc(
         val devId: String = "020000001234",
         val ticket: ByteArray = ByteArray(16) { (it + 1).toByte() },

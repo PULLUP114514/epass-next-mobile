@@ -59,7 +59,7 @@ internal fun AppsScreen(connection: PackageConnection? = rememberPackageConnecti
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("设备连接", style = MaterialTheme.typography.titleMedium)
                         Text("请通过蓝牙连接通行证。")
-                        Button(onClick = { picker = true }) { Text("选择蓝牙设备") }
+                        Button(shape = MaterialTheme.shapes.small, onClick = { picker = true }) { Text("选择蓝牙设备") }
                     }
                 }
                 PackageControls(connection, system = false, source = source, online = online, command = command,

@@ -2,6 +2,7 @@ package cc.iccmc.epassnext.manager.ui.screens
 
 import android.graphics.Bitmap
 import cc.iccmc.epassnext.manager.ui.components.ColorPickerDialog
+import cc.iccmc.epassnext.manager.ui.components.FloatingError
 import cc.iccmc.epassnext.manager.ui.components.colorToHex
 import android.graphics.BitmapFactory
 import android.graphics.Paint
@@ -38,8 +39,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -67,7 +66,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -177,6 +175,7 @@ fun MaterialEditorScreen(
     }
 
     Scaffold(
+        snackbarHost = { FloatingError(state.error, viewModel::clearError) },
         topBar = {
             TopAppBar(
                 title = { Text("新建素材") },
@@ -206,18 +205,6 @@ fun MaterialEditorScreen(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.surface)
         ) {
-            state.error?.let { message ->
-                Snackbar(
-                    action = {
-                        TextButton(onClick = viewModel::clearError) {
-                            Text("关闭")
-                        }
-                    }
-                ) {
-                    Text(message)
-                }
-            }
-
             if (state.isLoadingVideo) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
@@ -282,7 +269,7 @@ private fun EmptyPicker(onPick: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(24.dp))
-        Button(onClick = onPick) {
+        Button(shape = MaterialTheme.shapes.small, onClick = onPick) {
             Text("选择循环视频")
         }
     }
@@ -468,7 +455,7 @@ private fun TabDragHandle(
             modifier = Modifier
                 .width(48.dp)
                 .height(4.dp)
-                .clip(RoundedCornerShape(2.dp))
+                .clip(MaterialTheme.shapes.small)
                 .background(
                     when (state) {
                         TabHandleState.Expanded -> MaterialTheme.colorScheme.primary
@@ -510,7 +497,7 @@ private fun SegmentPlaceholder(
                         style = MaterialTheme.typography.bodySmall
                     )
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = onEnableIntro, enabled = enabled) {
+                    Button(shape = MaterialTheme.shapes.small, onClick = onEnableIntro, enabled = enabled) {
                         Text("启用入场动画")
                     }
                 } else {
@@ -520,7 +507,7 @@ private fun SegmentPlaceholder(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = onPickIntro, enabled = enabled) {
+                    Button(shape = MaterialTheme.shapes.small, onClick = onPickIntro, enabled = enabled) {
                         Text("选择视频")
                     }
                 }
@@ -1230,6 +1217,7 @@ private fun TrimTabContent(
                 )
             }
             OutlinedButton(
+                shape = MaterialTheme.shapes.small,
                 enabled = !state.isExporting,
                 onClick = onPickLoop
             ) {
@@ -1272,6 +1260,7 @@ private fun IntroTabContent(
             val info = state.intro.videoInfo
             if (info == null) {
                 Button(
+                    shape = MaterialTheme.shapes.small,
                     enabled = !state.isExporting,
                     onClick = onPickIntro,
                     modifier = Modifier.fillMaxWidth()
@@ -1300,6 +1289,7 @@ private fun IntroTabContent(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedButton(
+                        shape = MaterialTheme.shapes.small,
                         enabled = !state.isExporting,
                         onClick = onPickIntro,
                     ) {
@@ -1483,6 +1473,7 @@ private fun OverlayTabContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OutlinedButton(
+                    shape = MaterialTheme.shapes.small,
                     onClick = onToggleAnimPreview,
                     enabled = !isExporting,
                     modifier = Modifier.weight(1f),
@@ -1537,7 +1528,7 @@ private fun OverlayTypeMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(shape = MaterialTheme.shapes.small, onClick = { open = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
             Text("通行证模板 · " + selected.title + "  ▾")
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
@@ -1842,8 +1833,8 @@ private fun PresetIconChip(
     val borderColor = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .border(2.dp, borderColor, RoundedCornerShape(6.dp))
+            .clip(MaterialTheme.shapes.small)
+            .border(2.dp, borderColor, MaterialTheme.shapes.small)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(enabled = enabled, onClick = onSelect)
             .padding(6.dp),
@@ -1853,7 +1844,7 @@ private fun PresetIconChip(
         Box(
             modifier = Modifier
                 .size(36.dp)
-                .background(Color(0xFF222222), RoundedCornerShape(4.dp)),
+                .background(Color(0xFF222222), MaterialTheme.shapes.small),
             contentAlignment = Alignment.Center
         ) {
             if (bitmap != null) {
@@ -1940,7 +1931,7 @@ private fun ImagePickerRow(
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(MaterialTheme.shapes.small)
                     .background(Color(0xFF222222)),
                 contentAlignment = Alignment.Center
             ) {
@@ -2019,9 +2010,9 @@ private fun ColorField(
             Box(
                 modifier = Modifier
                     .size(36.dp)
-                    .clip(CircleShape)
+                    .clip(MaterialTheme.shapes.small)
                     .background(Color((parsed or 0xFF000000L).toInt()))
-                    .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small)
                     .clickable(enabled = enabled) { pickerOpen = true }
             )
         }
@@ -2069,13 +2060,13 @@ private fun ColorPresetRow(
             Box(
                 modifier = Modifier
                     .size(26.dp)
-                    .clip(CircleShape)
+                    .clip(MaterialTheme.shapes.small)
                     .background(Color((c or 0xFF000000L).toInt()))
                     .border(
                         width = if (isSelected) 2.dp else 1.dp,
                         color = if (isSelected) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.outlineVariant,
-                        shape = CircleShape,
+                        shape = MaterialTheme.shapes.small,
                     )
                     .clickable(enabled = enabled) { onSelect(c) },
             )

@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -111,23 +112,30 @@ internal fun MaterialPreviewDialog(
     autoPlay: Boolean = false,
     action: @Composable () -> Unit = {},
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = MaterialTheme.shapes.large) {
-            Column {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
-                    Text(name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.titleLarge)
-                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭预览") }
-                }
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                    key(video) { Preview(video, autoPlay, cover) }
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                        if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary)
-                        if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodyMedium)
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.padding(16.dp).widthIn(max = 760.dp), shape = MaterialTheme.shapes.large) {
+            BoxWithConstraints {
+                val wide = maxWidth > maxHeight && maxWidth >= 480.dp
+                val preview: @Composable () -> Unit = { key(video) { Preview(video, autoPlay, cover) } }
+                Row {
+                    if (wide) Box(Modifier.fillMaxWidth(0.41f)) { preview() }
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
+                            Text(name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleLarge)
+                            IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭预览") }
+                        }
+                        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                            if (!wide) preview()
+                            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                                if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary)
+                                if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                        action()
                     }
                 }
-                action()
             }
         }
     }
@@ -144,7 +152,7 @@ private fun Preview(video: Uri?, autoPlay: Boolean, cover: @Composable () -> Uni
         contentAlignment = Alignment.Center) {
         if (!playing || video == null) {
             cover()
-            if (video != null) FilledTonalButton(onClick = { playing = true; failed = false },
+            if (video != null) FilledTonalButton(shape = MaterialTheme.shapes.small, onClick = { playing = true; failed = false },
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
                 Icon(Icons.Default.PlayArrow, null)
                 Text(if (failed) "重试播放" else "播放循环预览")

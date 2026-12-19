@@ -18,13 +18,13 @@ import cc.iccmc.epassnext.manager.ui.components.formatFileSize
 import java.security.MessageDigest
 
 @Composable
-internal fun ManagerUpdateRow(updates: ManagerUpdates, allowReminder: Boolean) {
+internal fun ManagerUpdateRow(updates: ManagerUpdates, tile: Modifier?, allowReminder: Boolean) {
     val context = LocalContext.current
     val installed = remember(context) {
         context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
     }
     val hint = if (updates.badge) "有新版本" else "检查新版本"
-    ToolRow(Icons.Outlined.SystemUpdate, "管理器更新", "Android · ${installed.versionName}  $hint", updates.badge) {
+    ToolRow(Icons.Outlined.SystemUpdate, "管理器更新", "Android · ${installed.versionName}  $hint", updates.badge, tile) {
         updates.check(manual = true)
     }
     if (!updates.visible || !allowReminder) return

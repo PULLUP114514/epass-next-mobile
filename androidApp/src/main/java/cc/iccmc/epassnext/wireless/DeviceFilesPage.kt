@@ -285,7 +285,7 @@ private fun FilesBrowser(peer: JSONObject) {
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { error = e.localizedMessage ?: "读取图片失败"; preview = false }
                 }
-                if (!preview) OutlinedButton(enabled = !busy, onClick = { preview = true }) { Text("预览图片") }
+                if (!preview) OutlinedButton(shape = MaterialTheme.shapes.small, enabled = !busy, onClick = { preview = true }) { Text("预览图片") }
                 else image?.let { Image(it.asImageBitmap(), "文件图片预览", Modifier.fillMaxWidth().heightIn(max = 200.dp)) }
                     ?: LinearProgressIndicator(Modifier.fillMaxWidth())
             }

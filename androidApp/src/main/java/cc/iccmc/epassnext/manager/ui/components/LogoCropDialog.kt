@@ -97,7 +97,7 @@ internal fun LogoCropDialog(
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     TextButton(onClick = onCancel) { Text("取消") }
                     Text(if (badge) "裁剪擦身徽章" else "裁剪开机 Logo", style = MaterialTheme.typography.titleMedium)
-                    Button(enabled = cropper != null, onClick = {
+                    Button(shape = MaterialTheme.shapes.small, enabled = cropper != null, onClick = {
                         val view = cropper ?: return@Button
                         val selection = view.cropRect ?: return@Button
                         if (!selection.isEmpty) onApply(selection, view.rotatedDegrees)

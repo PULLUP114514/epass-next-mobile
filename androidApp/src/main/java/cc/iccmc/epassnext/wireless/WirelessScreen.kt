@@ -35,7 +35,7 @@ internal fun Section(title: String, content: @Composable ColumnScope.() -> Unit)
 
 @Composable
 private fun Action(label: String, enabled: Boolean = true, onClick: () -> Unit) {
-    OutlinedButton(onClick = onClick, enabled = enabled && !NextWireless.busy) { Text(label) }
+    OutlinedButton(shape = MaterialTheme.shapes.small, onClick = onClick, enabled = enabled && !NextWireless.busy) { Text(label) }
 }
 
 private enum class PickerAction { Scan, Camera, Pair }
@@ -101,36 +101,53 @@ internal fun BlePicker(initialLink: String? = null, close: () -> Unit) {
     LaunchedEffect(picked, NextWireless.busy) {
         if (picked && NextWireless.connected && NextWireless.identity !== previousDevice && !NextWireless.busy) close()
     }
-    AlertDialog(onDismissRequest = close, title = { Text("选择蓝牙设备") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (NextWireless.pairing.running) LinearProgressIndicator(Modifier.fillMaxWidth())
-            NextWireless.pairingPrompt?.let { prompt ->
-                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
-                    Text(prompt, Modifier.fillMaxWidth().padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+    androidx.compose.ui.window.Dialog(onDismissRequest = close,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.padding(12.dp).widthIn(max = 560.dp).fillMaxWidth(), shape = MaterialTheme.shapes.large) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("选择蓝牙设备", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    TextButton(enabled = !NextWireless.busy, onClick = { action = PickerAction.Scan }) { Text("重新扫描") }
+                    TextButton(onClick = close) { Text("关闭") }
                 }
-            }
-            Button(enabled = !NextWireless.busy, onClick = { action = PickerAction.Camera }, modifier = Modifier.fillMaxWidth()) {
-                Text("扫码配对新设备")
-            }
-            NextWireless.nearby.forEach { target ->
-                val tags = buildList {
-                    if (target.rescue) add("[救援]")
-                    if (target.pairable) add("[可配对]")
-                }.joinToString(" ")
-                val title = if (tags.isNotEmpty()) "${target.label} $tags" else target.label
-                OutlinedButton(enabled = !NextWireless.busy, onClick = {
-                    picked = true
-                    NextWireless.connect(context, target)
-                }, modifier = Modifier.fillMaxWidth()) {
-                    val signal = target.rssi?.let { " · $it dBm" }.orEmpty()
-                    Text("$title · ${target.device.address}$signal")
+                val listScroll = rememberScrollState()
+                LaunchedEffect(NextWireless.pairingPrompt, NextWireless.pairing.running) {
+                    if (NextWireless.pairing.running) listScroll.scrollTo(0)
                 }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(listScroll),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (NextWireless.pairing.running) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    NextWireless.pairingPrompt?.let { prompt ->
+                        Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
+                            Text(prompt, Modifier.fillMaxWidth().padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    Button(shape = MaterialTheme.shapes.small, enabled = !NextWireless.busy, onClick = { action = PickerAction.Camera }, modifier = Modifier.fillMaxWidth()) {
+                        Text("扫码配对新设备")
+                    }
+                    NextWireless.nearby.forEach { target ->
+                        val tags = buildList {
+                            if (target.rescue) add("[救援]")
+                            if (target.connectable && target.pairable) add("[可配对]")
+                        }.joinToString(" ")
+                        val title = if (tags.isNotEmpty()) "${target.label} $tags" else target.label
+                        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = target.selectable && !NextWireless.busy, onClick = {
+                            picked = true
+                            NextWireless.connect(context, target)
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            val signal = target.rssi?.let { " · $it dBm" }.orEmpty()
+                            Text("$title · ${target.device.address}$signal")
+                        }
+                    }
+                    val feedback = error.ifEmpty { NextWireless.pairing.message }
+                    if (feedback.isNotEmpty()) Text(feedback)
+                }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                Text("配对新设备时，请在通行证上选择「设置 → 连接与设备 → 蓝牙与设备 → 配对新设备」，再用手机扫码或重新扫描。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            val feedback = error.ifEmpty { NextWireless.pairing.message }
-            if (feedback.isNotEmpty()) Text(feedback)
         }
-    }, confirmButton = { TextButton(enabled = !NextWireless.busy, onClick = { action = PickerAction.Scan }) { Text("重新扫描") } },
-    dismissButton = { TextButton(onClick = close) { Text("关闭") } })
+    }
 }
 
 @Composable
@@ -160,7 +177,7 @@ fun WirelessToolPage(tool: String, back: () -> Unit) {
             "uart-terminal" -> "无线终端"
             else -> "启动诊断"
         }, style = MaterialTheme.typography.headlineSmall)
-        if (!session.connected) Button(onClick = { picker = true }) { Text("选择蓝牙设备") }
+        if (!session.connected) Button(shape = MaterialTheme.shapes.small, onClick = { picker = true }) { Text("选择蓝牙设备") }
         if (tool == "boot-diagnostics") BootCaptureControls()
     }
 }

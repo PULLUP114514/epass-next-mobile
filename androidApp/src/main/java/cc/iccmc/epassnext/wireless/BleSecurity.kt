@@ -146,6 +146,10 @@ internal class AndroidKeyStoreBleBondStore(context: Context) : BleBondStore {
     private val prefs = context.applicationContext.getSharedPreferences("epass_ble_bonds_v1", Context.MODE_PRIVATE)
     private val keyAlias = "epass_ble_bonds_master_v1"
 
+    fun knownDevices(): List<BleBondRecord> = prefs.all.keys
+        .filter { it.startsWith("bond_") }
+        .mapNotNull { get(it.removePrefix("bond_")) }
+
     private fun masterKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey(keyAlias, null) as? SecretKey)?.let { return it }

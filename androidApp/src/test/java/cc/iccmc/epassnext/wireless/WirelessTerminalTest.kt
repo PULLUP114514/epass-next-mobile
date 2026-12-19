@@ -23,6 +23,34 @@ class TerminalInputTest {
         input.onApplied()
     }
 
+    @Test fun twoDeletesInOneImeBatch() {
+        edit(DeleteSurroundingTextCommand(1, 0), DeleteSurroundingTextCommand(1, 0))
+        assertEquals(listOf("\u007f\u007f"), sent)
+    }
+
+    @Test fun replaceCommittedCharacterBeforeNextFrame() {
+        edit(CommitTextCommand("a", 1))
+        edit(DeleteSurroundingTextCommand(1, 0), CommitTextCommand("b", 1))
+        assertEquals(listOf("a", "\u007fb"), sent)
+    }
+
+    @Test fun replacingSupplementaryCharacterOnlyBackspacesOnce() {
+        edit(CommitTextCommand("😀", 1))
+        edit(DeleteSurroundingTextCommand(2, 0), CommitTextCommand("😄", 1))
+        assertEquals(listOf("😀", "\u007f😄"), sent)
+    }
+
+    @Test fun commitAndStartNextCompositionInOneBatch() {
+        edit(SetComposingTextCommand("ni", 1))
+        applyFrame()
+        edit(CommitTextCommand("你", 1), SetComposingTextCommand("h", 1))
+        assertEquals(listOf("你"), sent)
+        applyFrame()
+        edit(SetComposingTextCommand("hao", 1))
+        edit(CommitTextCommand("好", 1))
+        assertEquals(listOf("你", "好"), sent)
+    }
+
     @Test fun selectionAndFinishAfterCommitDoNotResendText() {
         val start = displayed.selection.end
         edit(CommitTextCommand("a", 1))

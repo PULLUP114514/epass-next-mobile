@@ -47,7 +47,17 @@ data class NearbyBmc(
     val idTail: String? = null,
     val pairable: Boolean = false,
     val rescue: Boolean = false,
-)
+    val connectable: Boolean,
+    val known: Boolean = false,
+) {
+    val selectable get() = canSelectDevice(connectable, pairable, rescue, known)
+}
+
+internal fun canSelectDevice(connectable: Boolean, pairable: Boolean, rescue: Boolean, known: Boolean) =
+    connectable && (pairable || rescue || known)
+
+internal fun BleBondRecord.matchesScan(address: String, tail: String?): Boolean =
+    lastAddress.equals(address, ignoreCase = true) && (tail == null || deviceId.endsWith(tail, ignoreCase = true))
 
 internal class BleLiveStream(private val consume: (Boolean, ByteArray) -> Unit) {
     val failure = CompletableDeferred<Throwable>()
@@ -144,6 +154,7 @@ internal suspend fun scanBmcs(context: Context): List<NearbyBmc> {
                 device = result.device,
                 label = result.scanRecord?.deviceName?.takeIf { it.isNotBlank() } ?: fallbackName,
                 rssi = result.rssi,
+                connectable = result.isConnectable,
                 idTail = adv?.idTail,
                 pairable = adv?.pairable == true,
                 rescue = adv?.rescue == true,
@@ -156,9 +167,17 @@ internal suspend fun scanBmcs(context: Context): List<NearbyBmc> {
     scanner.startScan(listOf(filter), settings, callback)
     try {
         withTimeoutOrNull(5000) { failure.await() }
-        return found.values.sortedByDescending { it.rssi }
     } finally { scanner.stopScan(callback) }
+    return found.values.sortedByDescending { it.rssi }.withKnownDevices(context)
 }
+
+internal suspend fun List<NearbyBmc>.withKnownDevices(context: Context) =
+    withContext(Dispatchers.IO) {
+        val bonds = AndroidKeyStoreBleBondStore(context).knownDevices()
+        map { target ->
+            target.copy(known = bonds.any { it.matchesScan(target.device.address, target.idTail) })
+        }
+    }
 
 // The selected device owns the Wi-Fi lease across several independent GATT connections.
 @SuppressLint("MissingPermission")

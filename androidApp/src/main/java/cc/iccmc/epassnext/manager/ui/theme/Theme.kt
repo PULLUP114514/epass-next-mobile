@@ -1,7 +1,6 @@
 package cc.iccmc.epassnext.manager.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -55,9 +54,8 @@ fun EPass管理器Theme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Co
             bodySmall = bodyStyle(13, 19), labelLarge = bodyStyle(14, 20), labelMedium = bodyStyle(13, 18), labelSmall = bodyStyle(12, 16),
         )
     }
-    val cut = CutCornerShape(bottomEnd = if (darkTheme) 10.dp else 6.dp)
-    val shapes = Shapes(extraSmall = RoundedCornerShape(2.dp), small = RoundedCornerShape(2.dp),
-        medium = cut, large = cut, extraLarge = cut)
+    val square = RoundedCornerShape(0.dp)
+    val shapes = Shapes(extraSmall = square, small = square, medium = square, large = square, extraLarge = square)
     CompositionLocalProvider(LocalNextPalette provides palette, LocalDataFont provides mono) {
         MaterialTheme(colorScheme = scheme, typography = typography, shapes = shapes, content = content)
     }

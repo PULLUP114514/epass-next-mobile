@@ -112,19 +112,19 @@ private fun NetworkToolsContent() {
             }
         }) { Text("忘记网络") } })
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        OutlinedButton(enabled = enabled && connected, onClick = {
+        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = enabled && connected, onClick = {
             run("正在创建并验证设备热点…") { NextWireless.withManagementWifi(context) { "设备直连热点验证成功" } }
         }) { Text("创建直连热点") }
-        OutlinedButton(enabled = enabled && connected, onClick = { edit(NetworkForm.Station) }) { Text("配置局域网") }
-        OutlinedButton(enabled = enabled && connected, onClick = { confirmForget = true }) { Text("忘记已保存网络") }
-        OutlinedButton(enabled = enabled && connected, onClick = {
+        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = enabled && connected, onClick = { edit(NetworkForm.Station) }) { Text("配置局域网") }
+        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = enabled && connected, onClick = { confirmForget = true }) { Text("忘记已保存网络") }
+        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = enabled && connected, onClick = {
             run("正在验证设备 Wi-Fi…") { NextWireless.testExistingWifi(context, false); "设备当前 Wi-Fi 验证成功" }
         }) { Text("使用设备当前 Wi-Fi") }
-        OutlinedButton(enabled = enabled && connected, onClick = {
+        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = enabled && connected, onClick = {
             run("正在验证系统路由…") { NextWireless.testExistingWifi(context, true); "系统当前网络已验证这台通行证" }
         }) { Text("通过系统当前网络连接") }
-        OutlinedButton(enabled = enabled, onClick = { edit(NetworkForm.Manual) }) { Text("手动连接 · 地址和令牌") }
-        OutlinedButton(enabled = enabled && connected, onClick = {
+        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = enabled, onClick = { edit(NetworkForm.Manual) }) { Text("手动连接 · 地址和令牌") }
+        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = enabled && connected, onClick = {
             run("正在关闭设备 Wi-Fi…") { NextWireless.stopWifiFromTools(); "设备已确认关闭 Wi-Fi" }
         }) { Text("关闭设备 Wi-Fi") }
         if (pending) LinearProgressIndicator(Modifier.fillMaxWidth())
