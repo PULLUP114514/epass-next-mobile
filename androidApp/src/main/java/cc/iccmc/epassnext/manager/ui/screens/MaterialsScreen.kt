@@ -9,6 +9,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
@@ -19,12 +23,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import cc.iccmc.epassnext.wireless.BlePicker
 import cc.iccmc.epassnext.wireless.NextWireless
 import cc.iccmc.epassnext.manager.model.MaterialInfo
+import cc.iccmc.epassnext.manager.model.MaterialStorage
 import cc.iccmc.epassnext.manager.model.RemoteLoadProgress
 import cc.iccmc.epassnext.manager.model.RemoteMaterialInfo
 import cc.iccmc.epassnext.manager.ui.components.*
@@ -110,7 +116,7 @@ fun MaterialsScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                title = { Text(if (isRemoteAvailable) "素材管理 · 蓝牙" else "素材管理") },
+                title = { Text("素材管理") },
                 windowInsets = WindowInsets(0, 0, 0, 0),
                 actions = {
                     if (selectedTab == MaterialTab.Remote) TextButton(onClick = viewModel::rescanDevice,
@@ -236,13 +242,29 @@ fun MaterialsScreen(
 }
 
 @Composable
-private fun LocalMaterialList(
+internal fun LocalMaterialList(
     materials: List<MaterialInfo>,
     viewModel: MaterialsViewModel,
     sendSelection: () -> Unit,
     exportLauncher: androidx.activity.result.ActivityResultLauncher<String>,
     onPreview: (MaterialInfo) -> Unit
 ) {
+    val batch = viewModel.batch
+    var pendingSendUuid by rememberSaveable { mutableStateOf<String?>(null) }
+    pendingSendUuid?.let { uuid ->
+        materials.firstOrNull { it.uuid == uuid }?.let { info ->
+            MaterialSendDialog(
+                info = info,
+                onDismiss = { pendingSendUuid = null },
+                onSend = { target ->
+                    pendingSendUuid = null
+                    batch.startSelection(info, target)
+                    sendSelection()
+                }
+            )
+        }
+    }
+
     if (materials.isEmpty()) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -261,18 +283,14 @@ private fun LocalMaterialList(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (!viewModel.batch.selecting) item {
+        if (!batch.selecting) item {
             Text("长按素材可多选发送", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         items(materials, key = { it.uuid }) { info ->
-            val batch = viewModel.batch
             val item = batch.items.firstOrNull { it.uuid == info.uuid }
             val menuItems = buildList {
-                add(MaterialMenuItem("发送到设备") {
-                    batch.startSelection(info)
-                    sendSelection()
-                })
+                add(MaterialMenuItem("发送到设备") { pendingSendUuid = info.uuid })
                 add(MaterialMenuItem("预览") { onPreview(info) })
                 add(
                     MaterialMenuItem("导出 zip") {
@@ -306,6 +324,41 @@ private fun LocalMaterialList(
             )
         }
     }
+}
+
+@Composable
+private fun MaterialSendDialog(
+    info: MaterialInfo,
+    onDismiss: () -> Unit,
+    onSend: (MaterialStorage) -> Unit
+) {
+    var target by rememberSaveable(info.uuid) { mutableStateOf(MaterialStorage.NAND) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择上传位置") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(info.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.selectableGroup()) {
+                    MaterialStorage.entries.forEach { storage ->
+                        val selected = target == storage
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .selectable(selected, role = Role.RadioButton, onClick = { target = storage }),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            RadioButton(selected = selected, onClick = null)
+                            Text(storage.displayLabel)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSend(target) }) { Text("发送") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
 }
 
 @Composable
