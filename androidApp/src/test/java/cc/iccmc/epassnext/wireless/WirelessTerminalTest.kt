@@ -99,27 +99,70 @@ class TerminalInputTest {
 }
 
 class WirelessTerminalTest {
+    @Test fun cursorMovesWithoutChangingTheSelectableText() {
+        val terminal = TerminalBuffer()
+        assertEquals(TerminalSnapshot("", 0), terminal.snapshot())
+        terminal.append("😀\n你😀A".encodeToByteArray())
+        val text = "😀\n你😀A"
+        assertEquals(TerminalSnapshot(text, text.length), terminal.snapshot())
+        terminal.append("\u001b[2D".encodeToByteArray())
+        assertEquals(TerminalSnapshot(text, "😀\n你".length), terminal.snapshot())
+        terminal.append("\u001b[s\r\u001b[A".encodeToByteArray())
+        assertEquals(TerminalSnapshot(text, 0), terminal.snapshot())
+        terminal.append("\u001b[u\u001b[C".encodeToByteArray())
+        assertEquals(TerminalSnapshot(text, "😀\n你😀".length), terminal.snapshot())
+    }
+
+    @Test fun virtualColumnsAndEmptyLinesDoNotAddSpacesToCopiedText() {
+        val terminal = TerminalBuffer()
+        terminal.append("one\ntwo\u001b[1;7H".encodeToByteArray())
+        assertEquals(TerminalSnapshot("one\ntwo", 3, extraColumns = 3), terminal.snapshot())
+        terminal.append("\u001b[2K".encodeToByteArray())
+        assertEquals(TerminalSnapshot("\ntwo", 0, extraColumns = 6), terminal.snapshot())
+        terminal.append("\u001b[3;1H".encodeToByteArray())
+        assertEquals(TerminalSnapshot("\ntwo\n", 5), terminal.snapshot())
+    }
+
+    @Test fun privateCursorModeSurvivesFragmentationAndEraseUntilShownOrReset() {
+        val terminal = TerminalBuffer()
+        "\u001b[?25lxyz\u001b[2J\u001b[?2004h".encodeToByteArray()
+            .forEach { terminal.append(byteArrayOf(it)) }
+        assertEquals(TerminalSnapshot("", 0, cursorVisible = false), terminal.snapshot())
+        terminal.append("a\u001b[?1;25h".encodeToByteArray())
+        assertEquals(TerminalSnapshot("a", 1), terminal.snapshot())
+        terminal.append("\u001b[?25l\u001bc".encodeToByteArray())
+        assertEquals(TerminalSnapshot("", 0), terminal.snapshot())
+    }
+
+    @Test fun fullLineWaitsToWrapAndScrollbackKeepsACorrectCursorOffset() {
+        val terminal = TerminalBuffer(rows = 2, columns = 3)
+        terminal.append("abc".encodeToByteArray())
+        assertEquals(TerminalSnapshot("abc", 2), terminal.snapshot())
+        terminal.append("defg".encodeToByteArray())
+        assertEquals(TerminalSnapshot("def\ng", 5), terminal.snapshot())
+    }
+
     @Test fun utf8AndEscapeSequencesSplitAcrossNotifications() {
         val terminal = TerminalBuffer()
         "下发😀\r\n\u001b[32m完成\u001b[0m\u001b]0;设备\u0007".encodeToByteArray()
             .forEach { terminal.append(byteArrayOf(it)) }
-        assertEquals("下发😀\n完成", terminal.snapshot())
+        assertEquals("下发😀\n完成", terminal.snapshot().text)
     }
 
     @Test fun carriageReturnBackspaceAndEraseLineFollowReceivedBytes() {
         val terminal = TerminalBuffer()
         terminal.append("10%\r100%\rOK\u001b[K\nfoo\bX".encodeToByteArray())
-        assertEquals("OK\nfoX", terminal.snapshot())
+        assertEquals("OK\nfoX", terminal.snapshot().text)
         terminal.append("\u001b[1A\u001b[1G!".encodeToByteArray())
-        assertEquals("!K\nfoX", terminal.snapshot())
+        assertEquals("!K\nfoX", terminal.snapshot().text)
     }
 
     @Test fun retainedRowsAndLongLinesAreBounded() {
         val terminal = TerminalBuffer(rows = 2, columns = 3)
         terminal.append("abcdefg".encodeToByteArray())
-        assertEquals("def\ng", terminal.snapshot())
+        assertEquals("def\ng", terminal.snapshot().text)
         terminal.append("\nXYZ".encodeToByteArray())
-        assertEquals("g\nXYZ", terminal.snapshot())
+        assertEquals("g\nXYZ", terminal.snapshot().text)
     }
 
     @Test fun incompleteUtf8AndOscAreContained() {
@@ -127,6 +170,6 @@ class WirelessTerminalTest {
         terminal.append("先\u001b]title\u001b\\后".encodeToByteArray())
         terminal.append(byteArrayOf(0xe4.toByte(), 0xb8.toByte()))
         terminal.finish()
-        assertEquals("先后\ufffd", terminal.snapshot())
+        assertEquals("先后\ufffd", terminal.snapshot().text)
     }
 }
