@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -169,6 +170,42 @@ internal class TerminalBuffer(private val rows: Int = 240, private val columns: 
     }
 }
 
+internal class TerminalInput {
+    // Two invisible characters allow two soft backspaces in one frame. Mark the
+    // reset value so BasicTextField forwards a plain edit that restores the same
+    // text and cursor, e.g. when the IME cancels composition before a redraw.
+    private val empty = TextFieldValue(buildAnnotatedString {
+        append("\u200b\u200b")
+        addStringAnnotation("terminal", "placeholder", 0, length)
+    }, TextRange(2))
+    private var committed = empty.text
+
+    // Even empty -> empty must schedule a frame to acknowledge the editor reset.
+    var value by mutableStateOf(empty, neverEqualPolicy())
+        private set
+
+    fun onChange(changed: TextFieldValue): String {
+        if (changed.composition != null) {
+            value = changed
+            return ""
+        }
+        // Multiple IME callbacks can describe the same edit before Compose applies empty.
+        val before = committed
+        val after = changed.text
+        if (after == before && value.composition == null) return ""
+        value = empty
+        committed = after
+        if (after.startsWith(before)) return after.drop(before.length)
+        val start = before.commonPrefixWith(after).length
+        val suffix = before.drop(start).commonSuffixWith(after.drop(start))
+        return after.substring(start, after.length - suffix.length).ifEmpty { "\u007f" }
+    }
+
+    fun onApplied() {
+        if (value.composition == null) committed = empty.text
+    }
+}
+
 private val terminalKeys = listOf(
     "Ctrl-C" to "\u0003", "回车" to "\r", "退格" to "\u007f", "Tab" to "\t", "Esc" to "\u001b",
     "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C",
@@ -288,19 +325,16 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                     FilterChip(selected = follow, onClick = { follow = !follow }, label = { Text("跟随输出") })
                 }
                 if (direct) {
-                    val empty = remember { TextFieldValue("\u200b", TextRange(1)) }
-                    var composing by remember { mutableStateOf(empty) }
-                    OutlinedTextField(composing, onValueChange = { changed ->
-                        if (changed.composition != null) composing = changed else {
-                            val input = if (changed.text.isEmpty()) "\u007f" else changed.text.removePrefix("\u200b")
-                            if (input.isNotEmpty()) send(input)
-                            composing = empty
-                        }
+                    val input = remember { TerminalInput() }
+                    OutlinedTextField(input.value, onValueChange = { changed ->
+                        val text = input.onChange(changed)
+                        if (text.isNotEmpty()) send(text)
                     }, enabled = ready, modifier = Modifier.fillMaxWidth().onPreviewKeyEvent {
                         rawKey(it)?.let(::send) ?: false
                     }, singleLine = true, label = { Text("逐字发送至设备") },
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { send("\r") }))
+                    SideEffect { input.onApplied() }
                 } else {
                     fun submit() { if (send(command + "\r")) command = "" }
                     OutlinedTextField(command, { command = it }, modifier = Modifier.fillMaxWidth()

@@ -1,7 +1,102 @@
 package cc.iccmc.epassnext.wireless
 
+import androidx.compose.ui.text.input.*
 import org.junit.Assert.assertEquals
 import org.junit.Test
+
+class TerminalInputTest {
+    private val input = TerminalInput()
+    private var displayed = input.value
+    private val editor = EditProcessor().apply { reset(displayed, null) }
+    private val sent = mutableListOf<String>()
+
+    private fun edit(vararg commands: EditCommand) {
+        val changed = editor.apply(commands.toList())
+        if (changed == displayed) return // BasicTextField filters against the last frame.
+        val text = input.onChange(changed)
+        if (text.isNotEmpty()) sent.add(text)
+    }
+
+    private fun applyFrame() {
+        displayed = input.value
+        editor.reset(displayed, null)
+        input.onApplied()
+    }
+
+    @Test fun selectionAndFinishAfterCommitDoNotResendText() {
+        val start = displayed.selection.end
+        edit(CommitTextCommand("a", 1))
+        edit(SetSelectionCommand(start + 1, start + 1))
+        edit(FinishComposingTextCommand())
+        edit(SetSelectionCommand(start, start))
+        assertEquals(listOf("a"), sent)
+    }
+
+    @Test fun intentionalRepeatsWorkBeforeAndAfterTheFieldClears() {
+        edit(CommitTextCommand("a", 1))
+        edit(CommitTextCommand("a", 1))
+        applyFrame()
+        edit(CommitTextCommand("a", 1))
+        applyFrame()
+        edit(CommitTextCommand("b", 1))
+        assertEquals(listOf("a", "a", "a", "b"), sent)
+    }
+
+    @Test fun composingTextIsSentOnlyWhenCommitted() {
+        edit(CommitTextCommand("a", 1))
+        edit(SetComposingTextCommand("n", 1))
+        applyFrame()
+        edit(SetComposingTextCommand("ni", 1))
+        assertEquals(listOf("a"), sent)
+        edit(CommitTextCommand("你", 1))
+        edit(FinishComposingTextCommand())
+        assertEquals(listOf("a", "你"), sent)
+    }
+
+    @Test fun finishingAnUnchangedCandidateCommitsItOnce() {
+        edit(SetComposingTextCommand("字", 1))
+        applyFrame()
+        edit(FinishComposingTextCommand())
+        edit(FinishComposingTextCommand())
+        assertEquals(listOf("字"), sent)
+    }
+
+    @Test fun cancellingCompositionBeforeRedrawDoesNotLeaveAStaleCandidate() {
+        edit(SetComposingTextCommand("ni", 1))
+        edit(CommitTextCommand("", 1))
+        applyFrame()
+        edit(FinishComposingTextCommand())
+        edit(CommitTextCommand("x", 1))
+        assertEquals(listOf("x"), sent)
+    }
+
+    @Test fun pasteAndInsertionOnlySendTheInsertedCharacters() {
+        val pos = displayed.selection.end + 1
+        edit(CommitTextCommand("a😀b", 1))
+        edit(SetSelectionCommand(pos, pos))
+        edit(CommitTextCommand("你好", 1))
+        edit(FinishComposingTextCommand())
+        assertEquals(listOf("a😀b", "你好"), sent)
+    }
+
+    @Test fun deletingThePlaceholderSendsOneBackspacePerEdit() {
+        repeat(2) {
+            edit(DeleteSurroundingTextCommand(1, 0))
+            edit(FinishComposingTextCommand())
+            applyFrame()
+        }
+        assertEquals(listOf("\u007f", "\u007f"), sent)
+    }
+
+    @Test fun backspaceAfterTypingAndRapidBackspacesSurviveOneFrame() {
+        edit(CommitTextCommand("a", 1))
+        repeat(3) {
+            edit(DeleteSurroundingTextCommand(1, 0))
+            edit(FinishComposingTextCommand())
+        }
+        assertEquals(listOf("a", "\u007f", "\u007f", "\u007f"), sent)
+    }
+}
 
 class WirelessTerminalTest {
     @Test fun utf8AndEscapeSequencesSplitAcrossNotifications() {
