@@ -501,9 +501,10 @@ object NextWireless {
         requireNotNull(ble) { "蓝牙未连接" }.monitor(consume)
     }
 
-    internal suspend fun readBleFileFrame(request: ByteArray): ByteArray {
+    internal suspend fun readBleFileFrame(peer: JSONObject, request: ByteArray): ByteArray {
         check(!BootCapture.active && terminalConnection == null) { "蓝牙诊断正在使用此连接" }
         val selected = requireNotNull(ble) { "请先连接蓝牙设备" }
+        check(identity === peer) { "蓝牙设备已改变" }
         check(connected) { "设备身份尚未确认" }
         val reply = selected.readFiles(request)
         check(ble === selected) { "蓝牙设备已改变，读取已停止" }

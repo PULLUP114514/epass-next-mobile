@@ -10,7 +10,6 @@ import cc.iccmc.epassnext.wireless.needsFileWifi
 import cc.iccmc.epassnext.wireless.withBleFiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -44,9 +43,7 @@ class RemoteDispImgStore internal constructor(
                 val activeWifi = NextWireless.current
                 if (activeWifi != null && NextWireless.identity === peer && activeWifi.available) {
                     return withContext(Dispatchers.IO) {
-                        val job = currentCoroutineContext()
-                        action(activeWifi.fileService {
-                            job.ensureActive()
+                        action(activeWifi.fileService(currentCoroutineContext()) {
                             check(NextWireless.identity === peer && activeWifi.available) { "设备连接已改变" }
                         })
                     }
@@ -58,9 +55,7 @@ class RemoteDispImgStore internal constructor(
                 check(NextWireless.identity === peer) { "蓝牙设备已改变" }
                 return NextWireless.withManagementWifi(context.applicationContext) { http ->
                     withContext(Dispatchers.IO) {
-                        val job = currentCoroutineContext()
-                        action(http.fileService {
-                            job.ensureActive()
+                        action(http.fileService(currentCoroutineContext()) {
                             check(NextWireless.identity === peer && http.available) { "设备连接已改变" }
                         })
                     }

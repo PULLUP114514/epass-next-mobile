@@ -22,6 +22,8 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 internal class WifiRoute(val network: Network?, val lost: Deferred<Unit>, private val release: () -> Unit) : Closeable {
     private val released = AtomicBoolean()
@@ -178,16 +180,16 @@ class ManagementHttp internal constructor(origin: String, private val token: Str
         frame to count
     }
 
-    internal fun fileService(checkSession: () -> Unit): WirelessFiles = WirelessFiles({
-        checkSession()
+    internal fun fileService(
+        owner: CoroutineContext = EmptyCoroutineContext,
+        checkSession: () -> Unit,
+    ): WirelessFiles = sessionFiles(owner, checkSession, batch = {
         val (frame, count) = transferWindow
         WirelessFiles.Batch(frame, count) { body, limit ->
-            checkSession()
             request("POST", "/v1/files/batch", body, limit)
         }
-    }) {
-        checkSession()
-        request("POST", "/v1/files", it)
+    }) { _, frame ->
+        request("POST", "/v1/files", frame)
     }
 
     val files = fileService {}

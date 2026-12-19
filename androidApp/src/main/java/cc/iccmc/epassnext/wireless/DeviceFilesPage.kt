@@ -14,7 +14,6 @@ import java.io.RandomAccessFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -67,9 +66,7 @@ private suspend fun <T> transferFile(context: Context, peer: JSONObject, size: L
     check(NextWireless.identity === peer) { "设备已切换" }
     return NextWireless.withManagementWifi(context) { http ->
         withContext(Dispatchers.IO) {
-            val job = currentCoroutineContext()
-            action(http.fileService {
-                job.ensureActive()
+            action(http.fileService(currentCoroutineContext()) {
                 check(NextWireless.identity === peer && http.available) { "设备连接已改变" }
             })
         }
