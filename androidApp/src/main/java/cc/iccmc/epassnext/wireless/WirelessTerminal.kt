@@ -218,25 +218,39 @@ internal class TerminalInput {
         private set
 
     fun onChange(changed: TextFieldValue): String {
-        if (changed.composition != null) {
-            value = changed
-            return ""
-        }
-        // Multiple IME callbacks can describe the same edit before Compose applies empty.
+        // A single IME batch can commit one candidate and start composing the next.
+        val composing = changed.composition
         val before = committed
-        val after = changed.text
-        if (after == before && value.composition == null) return ""
-        value = empty
+        val after = if (composing == null) changed.text
+            else changed.text.removeRange(composing.min, composing.max)
+        if (composing == null && value.composition == null && after == before) return ""
+        value = if (composing == null) empty else changed
         committed = after
         if (after.startsWith(before)) return after.drop(before.length)
         val start = before.commonPrefixWith(after).length
         val suffix = before.drop(start).commonSuffixWith(after.drop(start))
-        return after.substring(start, after.length - suffix.length).ifEmpty { "\u007f" }
+        val removed = before.codePointCount(start, before.length - suffix.length)
+        return "\u007f".repeat(removed) + after.substring(start, after.length - suffix.length)
     }
 
     fun onApplied() {
         if (value.composition == null) committed = empty.text
     }
+}
+
+@Composable
+internal fun TerminalDirectInput(ready: Boolean, onComposing: () -> Unit, send: (String) -> Boolean) {
+    val input = remember { TerminalInput() }
+    OutlinedTextField(input.value, onValueChange = { changed ->
+        val text = input.onChange(changed)
+        if (changed.composition != null) onComposing()
+        if (text.isNotEmpty()) send(text)
+    }, enabled = ready, modifier = Modifier.fillMaxWidth().onPreviewKeyEvent {
+        rawKey(it)?.let(send) ?: false
+    }, singleLine = true, label = { Text("逐字发送至设备") },
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
+        keyboardActions = KeyboardActions(onSend = { send("\r") }))
+    SideEffect { input.onApplied() }
 }
 
 private val terminalKeys = listOf(
@@ -406,17 +420,7 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                     FilterChip(selected = follow, onClick = { follow = !follow }, label = { Text("跟随输出") })
                 }
                 if (direct) {
-                    val input = remember { TerminalInput() }
-                    OutlinedTextField(input.value, onValueChange = { changed ->
-                        val text = input.onChange(changed)
-                        if (changed.composition != null) inputCount++
-                        if (text.isNotEmpty()) send(text)
-                    }, enabled = ready, modifier = Modifier.fillMaxWidth().onPreviewKeyEvent {
-                        rawKey(it)?.let(::send) ?: false
-                    }, singleLine = true, label = { Text("逐字发送至设备") },
-                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { send("\r") }))
-                    SideEffect { input.onApplied() }
+                    TerminalDirectInput(ready, onComposing = { inputCount++ }, send = ::send)
                 } else {
                     fun submit() { if (send(command + "\r")) command = "" }
                     OutlinedTextField(command, { command = it; inputCount++ }, modifier = Modifier.fillMaxWidth()
