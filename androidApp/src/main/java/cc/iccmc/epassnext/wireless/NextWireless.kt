@@ -46,14 +46,41 @@ internal fun readLocal(context: Context, uri: Uri, limit: Int): ByteArray {
     }
 }
 
-internal data class PendingBoot(val owner: String, val session: Long, val command: String) {
+// Created only after the device has acknowledged ota-finish. The last image
+// identifies a combined transaction, including one whose BMC was sent first.
+internal data class PendingBoot(val owner: String, val ack: OtaAck, val command: String) {
+    private fun fields(status: String): Map<String, String> {
+        val fields = mutableMapOf<String, String>()
+        for (item in status.trim().split(' ')) {
+            val key = item.substringBefore('=')
+            val value = item.substringAfter('=', "")
+            if (value.isEmpty() || fields.put(key, value) != null) return emptyMap()
+        }
+        return fields
+    }
+
     fun confirmed(device: String, status: String): Boolean {
-        val fields = status.split(' ')
-        fun field(key: String) = fields.singleOrNull { it.startsWith("$key=") }?.substringAfter('=')
-        return owner == device && session > 0 && field("session")?.toLongOrNull() == session &&
-            field("state") == "4" && field("pending") == "0" && field("requested") == "0" &&
-            field("error") == "0" && field("finished") == "1" &&
-            field("bmc_committed") == (if (command == "ota-reboot") "1" else "0")
+        if (owner != device || ack.session <= 0 || ack.state != 4 || ack.received <= 0 ||
+            ack.received != ack.durable || ack.sequence <= 0 || ack.stage !in 2..3) return false
+        val actual = fields(status)
+        val bmc = if (command == "ota-reboot") "1" else "0"
+        val expected = mapOf(
+            "pending" to "0", "requested" to "0", "state" to "4", "error" to "0",
+            "session" to ack.session.toString(), "ack" to ack.sequence.toString(), "stage" to ack.stage.toString(),
+            "consumed" to ack.received.toString(), "durable" to ack.durable.toString(),
+            "bmc_staged" to bmc, "bmc_committed" to bmc,
+        )
+        // Older firmware publishes exactly these eleven fields. Accept only
+        // the complete old format or an explicitly finished newer transaction.
+        return actual == expected || actual.entries.containsAll(expected.entries) &&
+            actual["finished"] == "1" && actual["repair"] == "0"
+    }
+
+    fun cleared(status: String): Boolean {
+        val actual = fields(status)
+        return actual["finished"] == "0" || (actual["finished"] == null && actual["repair"] == null &&
+            listOf("pending", "requested", "session", "state", "error", "bmc_staged", "bmc_committed")
+                .all { actual[it] == "0" })
     }
 }
 
@@ -245,7 +272,7 @@ object NextWireless {
                     if (pending.confirmed(id, status)) {
                         reboot = pending.command
                         firmware.message = "上次提交已确认，可启动新固件"
-                    } else if ("finished=0" in status.split(' ')) {
+                    } else if (pending.cleared(status)) {
                         boots.remove(id)
                         firmware.message = "上次提交状态已改变，请检查固件版本"
                     } else {
@@ -679,7 +706,7 @@ object NextWireless {
         val owner = requireNotNull(identity).getString("device_id")
         check(boots[owner] == null && reboot == null) { "已有待启动的固件，请先确认并启动新固件" }
         val cmd = if (images.any { it.target == OtaTarget.BMC }) "ota-reboot" else "boot"
-        var lastSession = 0L
+        var lastAck: OtaAck? = null
         var lastReport = 0L
         var stage: OtaStage? = null
         suspend fun upload(wifi: ManagementHttp?) {
@@ -687,13 +714,13 @@ object NextWireless {
             installImages(AndroidOtaLink(wifi, peer), images, stage = {
                 stage = it
                 if (it == OtaStage.Committed) {
-                    boots[owner] = PendingBoot(owner, lastSession, cmd)
+                    boots[owner] = PendingBoot(owner, checkNotNull(lastAck), cmd)
                     if (ble === peer) reboot = cmd
                 }
                 progress = null
                 firmware.message = it.message
             }) { update ->
-                lastSession = update.session
+                lastAck = update.ack
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastReport >= 250 || update.received == update.total || update.received == 0) {
                     progress = update
