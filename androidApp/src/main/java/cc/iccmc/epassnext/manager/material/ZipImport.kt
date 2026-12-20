@@ -2,7 +2,6 @@ package cc.iccmc.epassnext.manager.material
 
 import android.content.Context
 import cc.iccmc.epassnext.manager.model.MaterialInfo
-import cc.iccmc.epassnext.manager.repository.DeviceNameIndex
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
@@ -85,16 +84,7 @@ object ZipImport {
             require(expectedUuid == null || info.uuid == expectedUuid) { "素材包与清单标识不符" }
             requireMaterialId(info.uuid)
             onEntry("materials/${info.uuid}")
-            val materials = File(filesDir, "materials")
-            val targetDir = File(materials, info.uuid)
-            require(!targetDir.exists()) { "素材 ${info.uuid} 已存在" }
-            val names = DeviceNameIndex()
-            materials.list().orEmpty().forEach { names.add(it) }
-            names.conflict(info.uuid)?.let { throw IllegalArgumentException("素材目录「${info.uuid}」与「$it」冲突") }
-            materials.mkdirs()
-            if (!packageDir.renameTo(targetDir)) {
-                throw IllegalStateException("无法保存导入的素材")
-            }
+            LocalMaterialStore(filesDir).importPackage(info.uuid, packageDir)
 
             return info
         } finally {

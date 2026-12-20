@@ -40,9 +40,11 @@ internal data class MaterialPayload(val uuid: String, val files: List<MaterialPa
 internal fun estimatedSpace(payloads: List<MaterialPayload>, block: Long): Long =
     payloads.fold(block) { sum, item -> Math.addExact(sum, item.allocation(block)) }
 
-internal fun LocalMaterialStore.payload(uuid: String): MaterialPayload {
+internal fun LocalMaterialStore.payload(uuid: String): MaterialPayload = materialPayload(materialDir(uuid), uuid)
+
+internal fun materialPayload(directory: File, uuid: String): MaterialPayload {
     require(safeName(uuid)) { "素材标识无效：$uuid" }
-    val entries = snapshotEntries(materialDir(uuid))
+    val entries = snapshotEntries(directory)
     val config = entries.singleOrNull { it.path == "epconfig.json" } ?: error("素材缺少 epconfig.json")
     require(EpConfig.parse(config.file.readText()).uuid == uuid) { "本地素材标识与目录不符" }
     return MaterialPayload(uuid, entries)
