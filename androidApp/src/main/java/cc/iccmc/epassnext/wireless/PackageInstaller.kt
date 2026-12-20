@@ -19,18 +19,35 @@ import java.io.File
 
 internal enum class InstallPhase { OPENING, CONFIRM, WORKING, DONE, FAILED }
 
+// STATX_MNT_ID_UNIQUE is unique only within one Linux boot. Keep both values
+// from the catalog the user saw, including across a second downgrade prompt.
+internal data class PackageCard(val mount: Long, val boot: String)
+
+internal fun JSONObject.packageMount(key: String): Long? = when (val id = opt(key)) {
+    is Int -> id.toLong()
+    is Long -> id
+    else -> null
+}?.takeIf { it > 0L }
+
+internal class InstallCatalog(val data: JSONObject, boot: String?) {
+    val card = data.packageMount("sdMount")?.let { mount ->
+        boot?.takeIf { it.matches(Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\n")) }
+            ?.let { PackageCard(mount, it) }
+    }
+}
+
 internal data class InstallState(
     val phase: InstallPhase,
     val info: Eppk? = null,
     val file: File? = null,
     val removal: JSONObject? = null,
-    val sd: Boolean = false,
+    val card: PackageCard? = null,
     val deviceVersion: String? = null,
     val remote: RepoSelection? = null,
     val message: String = "",
     val percent: Int? = null,
 ) {
-    val storage get() = removal?.getString("source") ?: if (sd) "sd" else "nand"
+    val storage get() = removal?.getString("source") ?: if (card != null) "sd" else "nand"
     val running get() = phase == InstallPhase.OPENING || phase == InstallPhase.WORKING
 }
 
@@ -44,7 +61,7 @@ internal fun Eppk.target(catalog: JSONObject?, system: Boolean, storage: String,
     if (catalog != null) {
         require(!system || builtin != null) { "此包不属于当前设备的系统组件。" }
         compatibility.mismatch(catalog.packageDevice())?.let { throw IllegalArgumentException("软件包与当前设备的$it。") }
-        require(storage != "sd" || sd && catalog.optLong("sdMount") != 0L) { "存储卡不可用，请重新选择。" }
+        require(storage != "sd" || sd && catalog.packageMount("sdMount") != null) { "存储卡不可用，请重新选择。" }
         for (row in rows) {
             if (row.optString("source") !in setOf(storage, "rom")) continue
             val sameId = row.optString("id") == id
@@ -151,7 +168,7 @@ internal fun PackageInstaller(
                                 }
                             }
                         }
-                        if (connected && canChooseStorage) InstallLocation(state.sd, onStorage)
+                        if (connected && canChooseStorage) InstallLocation(state.card != null, onStorage)
                         if (connected && system && !removing) Text("更新时连接可能短暂中断。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
