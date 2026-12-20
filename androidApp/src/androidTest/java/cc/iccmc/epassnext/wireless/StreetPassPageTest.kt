@@ -177,7 +177,8 @@ class StreetPassPageTest {
     }
 
     @Test fun editsCardSeparatelyFromModeAndShowsInbox() {
-        val library = BadgeLibrary(null, null) {}
+        var encoded: String? = null
+        val library = BadgeLibrary({ encoded }) { encoded = it }
         val card = PassCard(newPassId(), "本机昵称", "测试签名", byteArrayOf(2, 0))
         var mode = "auto"
         val pass = StreetPass { command ->
@@ -229,8 +230,30 @@ class StreetPassPageTest {
         }
     }
 
+    @Test fun staleRenameDialogReportsConflictWithoutChangingTheOtherWindow() {
+        var encoded: String? = null
+        val library = BadgeLibrary({ encoded }) { encoded = it }
+        library.add("初始图", presetBadge(3))
+        val other = BadgeLibrary({ encoded }) { encoded = it }
+        ui.setContent { MaterialTheme { BadgePicker(library, onDismiss = {}) } }
+        ui.onNodeWithText("管理").performClick()
+        ui.onNodeWithText("初始图").performClick()
+        ui.onNodeWithText("重命名").performClick()
+        ui.onNode(hasSetTextAction()).performTextReplacement("旧窗口")
+        ui.runOnIdle { assertEquals(true, other.rename(other.badges.single(), "其他窗口")) }
+        ui.onNodeWithText("保存").performClick()
+        ui.onNodeWithText("徽章库已更新").assertIsDisplayed()
+        ui.onNodeWithText("知道了").performClick()
+        ui.onNodeWithText("其他窗口").assertIsDisplayed()
+        ui.runOnIdle {
+            other.refresh()
+            assertEquals("其他窗口", other.badges.single().name)
+        }
+    }
+
     @Test fun newBadgeCanBeNamedReorderedRenamedAndDeleted() {
-        val library = BadgeLibrary(null, null) {}
+        var encoded: String? = null
+        val library = BadgeLibrary({ encoded }) { encoded = it }
         library.add("初始图", presetBadge(3))
         ui.setContent { MaterialTheme { BadgePicker(library, onDismiss = {}) } }
         ui.onNodeWithText("新建").performClick()
