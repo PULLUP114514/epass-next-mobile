@@ -4,6 +4,7 @@ import android.content.Context
 import cc.iccmc.epassnext.manager.model.DispImgInfo
 import cc.iccmc.epassnext.manager.repository.safeName
 import cc.iccmc.epassnext.operators.OperatorQuery
+import cc.iccmc.epassnext.wireless.MaterialCapacity
 import cc.iccmc.epassnext.wireless.NextWireless
 import cc.iccmc.epassnext.wireless.WirelessFiles
 import cc.iccmc.epassnext.wireless.needsFileWifi
@@ -116,6 +117,13 @@ class RemoteDispImgStore internal constructor(
     ): CardMeta {
         require(isValidDispImgName(name)) { "无效的扩列图文件名" }
         val remotePath = "/dispimg/$name"
+        // /dispimg and /assets share the persistent NAND volume. Check before
+        // starting a hotspot. The device rechecks while staging and publishing.
+        val disk = transport.control { MaterialCapacity.parse(null, it.materialCapacity()).nand }
+        val budget = disk.availableBytes - NAND_RESERVE_BYTES
+        if (budget < 0 || bytes.size > budget - budget % disk.blockBytes) {
+            throw WirelessFiles.FileError(ERRNO_ENOSPC)
+        }
         val digest = sha256Hex(bytes)
         if (!needsFileWifi(bytes.size.toLong())) {
             val uploadedOverBle = try {
@@ -253,6 +261,8 @@ class RemoteDispImgStore internal constructor(
 
     internal companion object {
         private const val ERRNO_ENOENT = 2L
+        private const val ERRNO_ENOSPC = 28L
+        private const val NAND_RESERVE_BYTES = 5L * 1024 * 1024
         private const val ERRNO_ENOTSUP = 95L
         private const val MAX_THUMB_BYTES = 64 * 1024
         internal const val MAX_THUMB_SIDE = 240
