@@ -131,7 +131,13 @@ class WirelessProtocolTest {
         return OtaImage(target, bytes, ByteArray(32))
     }
 
-    private class OtaDevice(var staged: Boolean = false, val failure: String? = null) : OtaLink {
+    private class OtaDevice(var staged: Boolean = false, val failure: String? = null,
+                            val combine: Boolean = false) : OtaLink {
+        var bmcSession = 0L
+        override suspend fun startBmc(): Boolean {
+            command("ota-bmc")
+            return combine
+        }
         val events = mutableListOf<String>()
         var commits = 0
         private var target = 0
@@ -154,7 +160,11 @@ class WirelessProtocolTest {
             val frame = ByteBuffer.wrap(frames.last()).order(ByteOrder.LITTLE_ENDIAN)
             val op = frame.getInt(4)
             when (op) {
-                10 -> { target = frame.getInt(36); event("begin$target") }
+                10 -> {
+                    target = frame.getInt(36)
+                    if (target == 7) bmcSession = frame.getInt(8).toLong() and 0xffffffffL
+                    event("begin$target")
+                }
                 11 -> if ("data$target" == failure) error("lost batch")
                 12 -> {
                     event("end$target")
@@ -164,6 +174,20 @@ class WirelessProtocolTest {
             val pos = frame.getInt(16) + if (op == 11) frame.getInt(20) else 0
             return OtaAck(frame.getInt(8).toLong() and 0xffffffffL, frame.getInt(12), pos, pos,
                 if (op == 12) 4 else 3, if (target == 7) 3 else 2)
+        }
+    }
+
+    @Test fun mixedUpdateBindsBmcSessionDigestAndTargets() = runBlocking {
+        val bmc = image(OtaTarget.BMC)
+        bmc.sha256.fill(0xab.toByte())
+        val images = listOf(bmc, image(OtaTarget.OPENSBI), image(OtaTarget.BOOT))
+        for (combine in listOf(false, true)) {
+            val device = OtaDevice(combine = combine)
+            installImages(device, images) {}
+            val id = device.bmcSession.toString(16).padStart(8, '0')
+            val command = if (combine) "ota-combine $id 5 ${"ab".repeat(32)}" else "ota"
+            assertEquals(command, device.events[4])
+            assertEquals(1, device.commits)
         }
     }
 

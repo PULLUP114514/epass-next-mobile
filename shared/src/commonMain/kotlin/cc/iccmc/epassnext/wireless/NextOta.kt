@@ -56,6 +56,11 @@ data class OtaAck(val session: Long, val sequence: Int, val received: Int, val d
 
 interface OtaLink {
     suspend fun command(value: String)
+    /** Older BMCs did not advertise explicit composition in the ota-bmc reply. */
+    suspend fun startBmc(): Boolean {
+        command("ota-bmc")
+        return false
+    }
     /** Must fail if the device already committed a BMC or cannot confirm its staging state. */
     suspend fun bmcStaged(): Boolean
     suspend fun waitStage(stage: Int)
@@ -130,7 +135,7 @@ suspend fun installImages(link: OtaLink, images: List<OtaImage>, stage: (OtaStag
     val targets = images.map { it.target }
     require(targets.isNotEmpty() && targets.distinct() == targets)
     val nand = images.filter { it.target != OtaTarget.BMC }.sortedBy { if (it.target == OtaTarget.OPENSBI) 0 else it.target.wire }
-    suspend fun transfer(item: OtaImage) {
+    suspend fun transfer(item: OtaImage): Long {
         val session = Random.nextLong(1, 0x100000000L)
         val data = item.data
         var seq = 1
@@ -158,23 +163,30 @@ suspend fun installImages(link: OtaLink, images: List<OtaImage>, stage: (OtaStag
             accepted(link.send(frames))
         }
         accepted(link.send(listOf(otaFrame(12, session, ++seq, offset, byteArrayOf(), 0, 0))), end = true)
+        return session
     }
+    var nandCommand = "ota"
     val bmc = images.find { it.target == OtaTarget.BMC }
     if (bmc != null) {
         stage(OtaStage.Image(bmc.target))
-        link.command("ota-bmc")
+        val combine = link.startBmc()
         link.waitStage(3)
-        transfer(bmc)
+        val session = transfer(bmc)
+        if (combine && nand.isNotEmpty()) {
+            val mask = nand.sumOf { 1 shl (it.target.wire - 1) }
+            val digest = bmc.sha256.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+            nandCommand = "ota-combine ${session.toString(16).padStart(8, '0')} $mask $digest"
+        }
     }
     for ((index, image) in nand.withIndex()) {
         stage(OtaStage.Image(image.target))
         if (index == 0) {
-            // "ota" preserves a staged BMC for a combined update. Never inherit one from another run.
+            // Explicitly discard a foreign stage even on older devices that would silently include it.
             if (bmc == null && link.bmcStaged()) {
                 link.command("ota-abort")
                 check(!link.bmcStaged()) { "上次暂存的 BMC 未清除，已停止更新" }
             }
-            link.command("ota")
+            link.command(nandCommand)
             link.waitStage(2)
         }
         transfer(image)

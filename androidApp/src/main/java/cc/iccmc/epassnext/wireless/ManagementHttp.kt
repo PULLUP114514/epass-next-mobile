@@ -321,10 +321,18 @@ internal class AndroidOtaLink(private val wifi: ManagementHttp?, private val ble
     private suspend fun http(method: String, path: String, body: ByteArray? = null) =
         withContext(Dispatchers.IO) { requireNotNull(wifi).request(method, path, body) }
 
-    override suspend fun command(value: String) {
-        if (wifi == null) requireNotNull(ble).command(value)
-        else check(http("POST", "/v1/control", value.encodeToByteArray()).decodeToString().startsWith("OK ")) { "设备未确认 OTA 控制命令" }
+    private suspend fun control(value: String): String {
+        if (wifi == null) return requireNotNull(ble).command(value)
+        val response = http("POST", "/v1/control", value.encodeToByteArray()).decodeToString()
+        check(response.startsWith("OK ")) { "设备未确认 OTA 控制命令" }
+        return response.removePrefix("OK ").trim()
     }
+
+    override suspend fun command(value: String) {
+        control(value)
+    }
+
+    override suspend fun startBmc() = "combine=1" in control("ota-bmc").split(' ')
 
     override suspend fun bmcStaged(): Boolean {
         val (staged, committed) = if (wifi != null) {
