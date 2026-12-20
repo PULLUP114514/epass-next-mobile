@@ -40,12 +40,20 @@ internal class MaterialPathIndex {
         }
     }
 
-    /** 只检查配置中的文件引用，显示名称、文案等不受文件名规则限制。 */
-    fun checkReferences(config: JSONObject, limit: Int, prefix: String = "") {
-        fun check(field: String) {
-            var value: Any? = config
-            for (key in field.split('.')) value = (value as? JSONObject)?.opt(key)
-            val path = (value as? String)?.takeIf { it.isNotEmpty() } ?: return
+    fun addFile(path: String, bytes: Long, limit: Int) {
+        add(path)
+        require(path.encodeToByteArray().size <= limit) {
+            "素材暂存路径过长，相对路径最多 $limit 个 UTF-8 字节：$path"
+        }
+        require(bytes in 0..MAX_DEVICE_FILE_BYTES) { "素材文件「$path」不能超过 4 GiB 减 1 字节" }
+    }
+
+    /** 只检查配置中的文件引用。ZIP 的外层目录只参与名称匹配，不计入设备路径。 */
+    fun checkReferences(config: JSONObject, limit: Int, prefix: String = "", sizeOf: (String) -> Long?) {
+        fun check(field: String, value: Any?, required: Boolean = false) {
+            if (!required && (value == null || value === JSONObject.NULL || value == "")) return
+            require(value is String && value.isNotBlank()) { "epconfig.json 中的 $field 必须是非空文件路径" }
+            val path = value
             val label = "epconfig.json 中的 $field「$path」"
             require(safeRelativePath(path)) { "$label 不是安全的相对路径" }
             require(path.encodeToByteArray().size <= limit) { "$label 路径过长，最多 $limit 个 UTF-8 字节" }
@@ -58,14 +66,28 @@ internal class MaterialPathIndex {
                 parent = parent?.directories?.get(name)
                 require(actual == null || (parent != null) == (i < parts.lastIndex)) { "$label 的文件与目录类型不符" }
             }
+            if (required) {
+                val bytes = requireNotNull(sizeOf(path)) { "$label 引用的文件不存在" }
+                require(bytes > 0) { "$label 引用的文件为空" }
+            }
         }
-        check("icon")
-        check("loop.file")
-        check("intro.file")
-        check("transition_in.options.image")
-        check("transition_loop.options.image")
-        for (key in listOf("image", "icon", "logo", "school_logo", "club_logo", "operator_class_icon"))
-            check("overlay.options.$key")
+        check("icon", config.opt("icon"))
+        check("loop.file", config.optJSONObject("loop")?.opt("file"), required = true)
+        val intro = config.optJSONObject("intro")
+        check("intro.file", intro?.opt("file"), required = intro?.opt("enabled") == true)
+        for (key in listOf("transition_in", "transition_loop")) {
+            check("$key.options.image", config.optJSONObject(key)?.optJSONObject("options")?.opt("image"))
+        }
+        val overlay = config.optJSONObject("overlay")
+        val options = overlay?.optJSONObject("options")
+        for (key in listOf("image", "icon", "logo", "school_logo", "club_logo", "operator_class_icon")) {
+            check("overlay.options.$key", options?.opt(key))
+        }
+        check("overlay.options.asset", options?.opt("asset"), required = overlay?.opt("type") == "spine")
+        val elements = options?.optJSONArray("elements") ?: return
+        for (i in 0 until elements.length()) {
+            check("overlay.options.elements[$i].image", elements.optJSONObject(i)?.opt("image"))
+        }
     }
 }
 
@@ -82,12 +104,9 @@ internal fun MaterialPayload.requireUploadable(batch: String, onEntry: (String) 
     val limit = materialPathLimit(batch)
     for (file in files) {
         onEntry(file.path)
-        paths.add(file.path)
-        require(file.path.encodeToByteArray().size <= limit) {
-            "素材「$uuid」暂存路径过长，相对路径最多 $limit 个 UTF-8 字节：${file.path}"
-        }
-        require(file.bytes in 0..MAX_DEVICE_FILE_BYTES) { "素材文件「${file.path}」不能超过 4 GiB 减 1 字节" }
+        paths.addFile(file.path, file.bytes, limit)
     }
     onEntry("epconfig.json")
-    paths.checkReferences(JSONObject(files.single { it.path == "epconfig.json" }.file.readText()), limit)
+    val config = files.single { it.path == "epconfig.json" }.file.readText()
+    paths.checkReferences(JSONObject(config), limit) { path -> files.find { it.path == path }?.bytes }
 }

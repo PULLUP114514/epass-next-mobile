@@ -77,7 +77,9 @@ object ZipImport {
             onEntry(prefix + "epconfig.json")
             val configFile = File(packageDir, "epconfig.json")
             val config = configFile.readText()
-            paths.checkReferences(JSONObject(config), limit, prefix)
+            paths.checkReferences(JSONObject(config), limit, prefix) { path ->
+                File(packageDir, path).takeIf { it.isFile }?.length()
+            }
             val info = EpConfig.parse(config)
 
             require(expectedUuid == null || info.uuid == expectedUuid) { "素材包与清单标识不符" }

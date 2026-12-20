@@ -148,6 +148,7 @@ internal class OperatorPackages(private val device: LibraryDevice) {
 
     suspend fun download(item: RemoteMaterialInfo, directory: File, onPath: (String) -> Unit = {},
                          progress: (String, Long, Long, Boolean) -> Unit) {
+        requireMaterialId(item.uuid)
         val result = job(request("export", "storage" to item.storage.protocolName, "dirName" to item.dirName))
         val path = result.getString("manifest")
         val digest = EXPORT.matchEntire(path)?.groupValues?.get(1) ?: error("板端整包清单路径无效")
@@ -161,8 +162,14 @@ internal class OperatorPackages(private val device: LibraryDevice) {
         val entries = parseManifest(bytes)
         val total = entries.fold(0L) { n, entry -> Math.addExact(n, entry.size) }
         val base = "/" + item.storage.materialDirPath(item.dirName)
-        var received = 0L
+        val paths = MaterialPathIndex()
+        val limit = materialPathLimit(operatorRequestId())
         for (entry in entries) {
+            onPath("$base/${entry.path}")
+            paths.addFile(entry.path, entry.size, limit)
+        }
+        var received = 0L
+        suspend fun downloadEntry(entry: Entry) {
             val remote = "$base/${entry.path}"
             onPath(remote)
             val target = File(directory, entry.path)
@@ -183,8 +190,13 @@ internal class OperatorPackages(private val device: LibraryDevice) {
             check(count == entry.size && hex(hash.digest()) == entry.sha256) { "素材内容校验失败：${entry.path}" }
             received += count
         }
-        onPath("$base/epconfig.json")
-        require(EpConfig.parse(File(directory, "epconfig.json").readText()).uuid == item.uuid) { "下载的素材标识不匹配" }
+        // 先核对配置与清单，避免下载不可用的媒体，也不让错误配置替换本机旧副本。
+        val config = entries.single { it.path == "epconfig.json" }
+        downloadEntry(config)
+        val text = File(directory, config.path).readText()
+        paths.checkReferences(JSONObject(text), limit) { path -> entries.find { it.path == path }?.size }
+        require(EpConfig.parse(text).uuid == item.uuid) { "下载的素材标识不匹配" }
+        for (entry in entries) if (entry !== config) downloadEntry(entry)
         onPath(base)
     }
 
