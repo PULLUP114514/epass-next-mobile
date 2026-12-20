@@ -4,6 +4,7 @@ import cc.iccmc.epassnext.manager.model.MaterialStorage
 import cc.iccmc.epassnext.manager.model.RemoteMaterialInfo
 import cc.iccmc.epassnext.manager.repository.LibraryDevice
 import cc.iccmc.epassnext.manager.repository.safeRelativePath
+import cc.iccmc.epassnext.wireless.interruptedResponse
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,7 +22,18 @@ internal class OperatorPackages(private val device: LibraryDevice) {
 
     private suspend fun command(value: JSONObject) = JSONObject(device.operatorCommand(value.toString()))
     suspend fun end(batch: String) { command(request("end", "batch" to batch)) }
-    suspend fun rescan() { command(request("rescan", "storage" to "all")) }
+    suspend fun rescan() {
+        val req = request("rescan", "storage" to "all")
+        try {
+            command(req)
+        } catch (e: IOException) {
+            // 重扫按当前目录重建索引，回执中断时可在原会话重试一次。
+            if (!interruptedResponse(e)) throw e
+            currentCoroutineContext().ensureActive()
+            command(req)
+        }
+    }
+
     suspend fun delete(item: RemoteMaterialInfo) {
         command(request("delete", "storage" to item.storage.protocolName, "dirName" to item.dirName))
     }

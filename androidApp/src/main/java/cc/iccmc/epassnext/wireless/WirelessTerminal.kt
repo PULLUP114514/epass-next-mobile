@@ -22,6 +22,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
@@ -204,13 +205,15 @@ internal class TerminalBuffer(private val rows: Int = 240, private val columns: 
 }
 
 internal class TerminalInput {
-    // Two invisible characters allow two soft backspaces in one frame. Mark the
-    // reset value so BasicTextField forwards a plain edit that restores the same
-    // text and cursor, e.g. when the IME cancels composition before a redraw.
-    private val empty = TextFieldValue(buildAnnotatedString {
-        append("\u200b\u200b")
-        addStringAnnotation("terminal", "placeholder", 0, length)
-    }, TextRange(2))
+    // BasicTextField filters edits equal to its last frame. Mark the displayed
+    // text so deleting and retyping a character before redraw still sends both.
+    private fun TextFieldValue.marked() = copy(annotatedString = buildAnnotatedString {
+        append(this@marked.text)
+        addStringAnnotation("terminal", "displayed", 0, length)
+    })
+
+    // Two invisible characters allow two soft backspaces in one frame.
+    private val empty = TextFieldValue("\u200b\u200b", TextRange(2)).marked()
     private var committed = empty.text
 
     // Even empty -> empty must schedule a frame to acknowledge the editor reset.
@@ -224,7 +227,14 @@ internal class TerminalInput {
         val after = if (composing == null) changed.text
             else changed.text.removeRange(composing.min, composing.max)
         if (composing == null && value.composition == null && after == before) return ""
-        value = if (composing == null) empty else changed
+        // Resetting the editor for every commit restarts the IME and can drop
+        // the next key. Echo its edit until typing pauses, replenishing the
+        // backspace placeholders when consumed and bounding large pastes.
+        value = when {
+            composing != null -> changed
+            after.length <= empty.text.length || after.length > 4096 -> empty
+            else -> changed.marked()
+        }
         committed = after
         if (after.startsWith(before)) return after.drop(before.length)
         val start = before.commonPrefixWith(after).length
@@ -234,23 +244,40 @@ internal class TerminalInput {
     }
 
     fun onApplied() {
-        if (value.composition == null) committed = empty.text
+        if (value === empty) committed = empty.text
+    }
+
+    fun clearIfIdle(displayed: TextFieldValue) {
+        if (value == displayed && value !== empty && value.composition == null) value = empty
     }
 }
 
 @Composable
 internal fun TerminalDirectInput(ready: Boolean, onComposing: () -> Unit, send: (String) -> Boolean) {
     val input = remember { TerminalInput() }
-    OutlinedTextField(input.value, onValueChange = { changed ->
+    val displayed = input.value
+    OutlinedTextField(displayed, onValueChange = { changed ->
         val text = input.onChange(changed)
         if (changed.composition != null) onComposing()
         if (text.isNotEmpty()) send(text)
     }, enabled = ready, modifier = Modifier.fillMaxWidth().onPreviewKeyEvent {
         rawKey(it)?.let(send) ?: false
     }, singleLine = true, label = { Text("逐字发送至设备") },
+        // Show only the pending candidate. The remote terminal owns echo,
+        // including whether a password is visible.
+        visualTransformation = remember { PasswordVisualTransformation('\u200b') },
+        prefix = displayed.composition?.let { range ->
+            { Text(displayed.text.substring(range.min, range.max)) }
+        },
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Text, imeAction = ImeAction.Send),
         keyboardActions = KeyboardActions(onSend = { send("\r") }))
     SideEffect { input.onApplied() }
+    LaunchedEffect(displayed) {
+        if (displayed.composition == null) {
+            delay(450)
+            input.clearIfIdle(displayed)
+        }
+    }
 }
 
 private val terminalKeys = listOf(
@@ -339,6 +366,7 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
     var output by remember { mutableStateOf(buffer.snapshot()) }
     var inputCount by remember { mutableIntStateOf(0) }
     var message by remember { mutableStateOf("正在订阅 APP 串口…") }
+    var lostBytes by remember { mutableLongStateOf(0L) }
     var direct by remember { mutableStateOf(false) }
     var follow by remember { mutableStateOf(true) }
     var command by remember { mutableStateOf("") }
@@ -358,7 +386,10 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                     }
                 }
                 try {
-                    NextWireless.monitorTerminal(ready = { ready = true; message = "" }) { bytes ->
+                    NextWireless.monitorTerminal(
+                        ready = { ready = true; message = "" },
+                        onOverrun = { lostBytes = it },
+                    ) { bytes ->
                         buffer.append(bytes)
                         redraw.trySend(Unit)
                     }
@@ -404,6 +435,10 @@ fun WirelessTerminalPage(onDismiss: () -> Unit) {
                 }
                 if (message.isNotBlank()) Text(message, style = MaterialTheme.typography.bodySmall)
                 else if (ready && output.text.isEmpty()) Text("按回车向设备请求提示符。", style = MaterialTheme.typography.bodySmall)
+                if (lostBytes > 0) Text(
+                    "BMC 串口缓冲区已覆盖 ${lostBytes} 字节，输出可能不完整。请分段或限速重试。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                )
                 Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainer) {
                     TerminalOutput(output, ready && activeDevice === initialDevice, inputCount, follow)
                 }

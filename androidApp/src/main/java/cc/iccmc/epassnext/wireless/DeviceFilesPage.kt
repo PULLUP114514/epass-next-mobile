@@ -8,23 +8,29 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.viewmodel.compose.viewModel
 import cc.iccmc.epassnext.manager.repository.safeName
 import java.io.File
 import java.io.RandomAccessFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
@@ -61,9 +67,7 @@ private suspend fun <T> transferFile(context: Context, peer: JSONObject, size: L
     check(NextWireless.identity === peer) { "设备已切换" }
     return NextWireless.withManagementWifi(context) { http ->
         withContext(Dispatchers.IO) {
-            val job = currentCoroutineContext()
-            action(http.fileService {
-                job.ensureActive()
+            action(http.fileService(currentCoroutineContext()) {
                 check(NextWireless.identity === peer && http.available) { "设备连接已改变" }
             })
         }
@@ -72,19 +76,42 @@ private suspend fun <T> transferFile(context: Context, peer: JSONObject, size: L
 
 @Composable
 fun DeviceFilesPage() {
+    // Keep the picker registered even if the device disconnects while saving.
+    val downloads = viewModel<DeviceDownloads>()
+    val resolver = LocalContext.current.contentResolver
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri == null) downloads.finish(null)
+        else downloads.finish { requireNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入目标文件" } }
+    }
     val peer = NextWireless.identity
-    if (peer == null) {
-        ConnectDevice("通过蓝牙连接通行证后即可浏览文件。")
+    if (!NextWireless.connected || peer == null) {
+        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("文件管理", style = MaterialTheme.typography.headlineSmall)
+            ConnectDevice("通过蓝牙连接通行证后即可浏览文件。")
+            if (downloads.status.value.isNotEmpty()) Text(downloads.status.value)
+        }
         return
     }
-    key(peer) { FilesBrowser(peer) }
+    key(peer) { FilesBrowser(peer, downloads) { exporter.launch(it) } }
 }
 
 internal fun validDevicePath(value: String) = value == "/" ||
     (value.startsWith("/") && value.drop(1).split('/').all(::safeName))
 
+internal fun deviceChildPath(parent: String, name: String) = parent.trimEnd('/') + "/" + name
+
+internal fun folderNameError(parent: String, name: String): String? = when {
+    name.isBlank() -> "请输入文件夹名称"
+    name == "." || name == ".." -> "不能使用「.」或「..」作为文件夹名称"
+    !safeName(name) || name.any { it.isISOControl() } -> "名称不能包含斜杠、反斜杠或控制字符"
+    name.length > 255 -> "文件夹名称过长"
+    // EFS1 单帧 1948 字节，扣除 32 字节头部。
+    deviceChildPath(parent, name).encodeToByteArray().size > 1916 -> "设备路径过长"
+    else -> null
+}
+
 @Composable
-private fun FilesBrowser(peer: JSONObject) {
+private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDestination: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var path by rememberSaveable { mutableStateOf("/root") }
@@ -101,13 +128,24 @@ private fun FilesBrowser(peer: JSONObject) {
     var loading by remember(path, retry, cursor) { mutableStateOf(true) }
     var transferring by remember { mutableStateOf(false) }
     var fraction by remember { mutableStateOf<Float?>(null) }
-    val busy = loading || transferring || NextWireless.busy
+    val busy = loading || transferring || downloads.saving || NextWireless.busy
     var error by remember(path, retry, cursor) { mutableStateOf("") }
-    var status by remember(path) { mutableStateOf("") }
+    var status by downloads.status
+    DisposableEffect(path) { onDispose { if (!downloads.saving) status = "" } }
     var upload by rememberSaveable { mutableStateOf<Uri?>(null) }
     var destination by rememberSaveable { mutableStateOf("") }
     var jump by rememberSaveable { mutableStateOf<String?>(null) }
+    var newFolder by rememberSaveable(path) { mutableStateOf(false) }
     var readError by remember(path, retry, cursor) { mutableStateOf("") }
+    if (newFolder && stat?.directory == true) {
+        NewFolderDialog(path, busy, onDismiss = { newFolder = false }) { target ->
+            status = ""
+            error = ""
+            withBleFiles(peer) { it.mkdir(target) }
+            status = "已创建文件夹 $target"
+            retry++
+        }
+    }
     jump?.let { input ->
         val target = input.trimEnd('/').ifEmpty { "/" }
         AlertDialog(onDismissRequest = { jump = null }, title = { Text("打开设备路径") },
@@ -144,30 +182,29 @@ private fun FilesBrowser(peer: JSONObject) {
                         ?.use { if (it.moveToFirst()) it.getString(0) else null }
                 }.getOrNull()?.takeIf(::safeName)
             }
-            destination = if (stat?.regular == true) path else path.trimEnd('/') + "/" + name.orEmpty()
+            destination = if (stat?.regular == true) path else deviceChildPath(path, name.orEmpty())
             upload = uri
             ""
         }
     }
-    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri != null) transfer {
-            val source = path
-            val size = withBleFiles(peer) { it.stat(source) }.also { require(it.regular) }.size
-            val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
-            status = "正在通过 $link 下载…"
+    fun download(source: String) = transfer {
+        val size = withBleFiles(peer) { it.stat(source) }.also { require(it.regular) }.size
+        val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
+        status = "正在通过 $link 下载…"
+        stageDownload(context.cacheDir, size, receive = { stream ->
             transferFile(context, peer, size) { files ->
-                requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { stream ->
-                    var done = 0L
-                    files.readTo(source, size) {
-                        stream.write(it)
-                        done += it.size
-                        fraction = fileTransferFraction(done, size)
-                        status = "$link · 已下载 $done / $size B"
-                    }
+                var done = 0L
+                files.readTo(source, size) {
+                    stream.write(it)
+                    done += it.size
+                    fraction = fileTransferFraction(done, size)
+                    status = "$link · 已下载 $done / $size B"
                 }
             }
-            "已下载 $size B"
+        }) { file ->
+            downloads.choose(file, size) { chooseDestination(source.substringAfterLast('/')) }
         }
+        ""
     }
     upload?.let { uri ->
         val target = destination
@@ -243,18 +280,21 @@ private fun FilesBrowser(peer: JSONObject) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("文件管理", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
             IconButton(enabled = !busy, onClick = { retry++ }) { Icon(Icons.Default.Refresh, "刷新") }
+            if (stat?.directory == true) IconButton(enabled = !busy, onClick = { newFolder = true }) {
+                Icon(Icons.Default.CreateNewFolder, "新建文件夹")
+            }
             IconButton(enabled = !busy && (stat?.regular == true || stat?.directory == true),
                 onClick = { importer.launch(arrayOf("*/*")) }) { Icon(Icons.Default.Upload, "上传") }
             if (stat?.regular == true) IconButton(enabled = !busy, onClick = {
-                exporter.launch(path.substringAfterLast('/'))
+                download(path)
             }) { Icon(Icons.Default.Download, "下载") }
         }
-        PathBar(path, !transferring, { path = it }, { jump = path })
+        PathBar(path, !transferring && !downloads.saving, { path = it }, { jump = path })
         HorizontalDivider()
         val progress = fraction
         if (progress != null) {
             LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-        } else if (loading || transferring) LinearProgressIndicator(Modifier.fillMaxWidth())
+        } else if (loading || transferring || downloads.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
         if (readError.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
@@ -262,7 +302,7 @@ private fun FilesBrowser(peer: JSONObject) {
             TextButton(enabled = !busy, onClick = { readAttempt++ }) { Text("重试") }
         }
         if (stat?.directory == true) key(path, retry) {
-            DirectoryList(peer, path, names, next, busy || readError.isNotEmpty() || jump != null || upload != null,
+            DirectoryList(peer, path, names, next, busy || readError.isNotEmpty() || jump != null || upload != null || newFolder,
                 enabled = !transferring, onNext = { cursor = it }, onOpen = { path = it })
         } else if (stat?.regular == true) {
             if (stat!!.size in 1..8388608L && path.substringAfterLast('.').lowercase() in listOf("png", "jpg", "jpeg", "webp", "gif")) {
@@ -303,6 +343,70 @@ private fun FilesBrowser(peer: JSONObject) {
 }
 
 @Composable
+internal fun NewFolderDialog(
+    parent: String, busy: Boolean, onDismiss: () -> Unit, create: suspend (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val focus = remember { FocusRequester() }
+    var name by rememberSaveable(parent) { mutableStateOf("") }
+    var creating by remember { mutableStateOf(false) }
+    var failure by remember(name) { mutableStateOf<String?>(null) }
+    val invalid = folderNameError(parent, name)
+    val message = failure ?: invalid?.takeIf { name.isNotEmpty() }
+    fun submit() {
+        if (busy || creating || folderNameError(parent, name) != null) return
+        val target = deviceChildPath(parent, name)
+        creating = true
+        failure = null
+        scope.launch {
+            try {
+                create(target)
+                onDismiss()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: WirelessFiles.FileError) {
+                failure = when (e.errno) {
+                    17L -> "已存在同名文件或文件夹，请换个名称"
+                    1L, 13L -> "没有权限在此目录创建文件夹"
+                    28L -> "设备存储空间不足"
+                    30L -> "此目录只读"
+                    36L -> "文件夹名称或路径过长"
+                    else -> e.message
+                }
+            } catch (e: Exception) {
+                failure = e.localizedMessage ?: "创建文件夹失败"
+            } finally {
+                creating = false
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!creating) onDismiss() },
+        title = { Text("新建文件夹") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(parent, maxLines = 1, overflow = TextOverflow.StartEllipsis)
+                OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth().focusRequester(focus),
+                    label = { Text("文件夹名称") }, singleLine = true, enabled = !creating,
+                    isError = message != null,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submit() }))
+                if (message != null) Text(message, color = MaterialTheme.colorScheme.error)
+                if (creating) LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text("通过蓝牙在当前目录创建。", style = MaterialTheme.typography.bodySmall)
+                LaunchedEffect(Unit) { focus.requestFocus() }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && !creating && invalid == null, onClick = ::submit) {
+                Text(if (creating) "创建中…" else "创建")
+            }
+        },
+        dismissButton = { TextButton(enabled = !creating, onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
 private fun PathBar(path: String, enabled: Boolean, open: (String) -> Unit, edit: () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         IconButton(enabled = enabled && path != "/", onClick = {
@@ -338,7 +442,6 @@ private fun DirectoryList(
 ) {
     val state = rememberLazyListState()
     val metadata = remember { mutableStateMapOf<String, WirelessFiles.Stat?>() }
-    fun child(name: String) = path.trimEnd('/') + "/" + name
     val nearEnd by remember(names.size, next, paused) {
         derivedStateOf {
             shouldLoadDirectory(names.size, state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1, next, paused)
@@ -355,7 +458,7 @@ private fun DirectoryList(
                 delay(150)
                 for (name in visible) {
                     if (metadata.containsKey(name)) continue
-                    metadata[name] = try { withBleFiles(peer) { it.stat(child(name)) } }
+                    metadata[name] = try { withBleFiles(peer) { it.stat(deviceChildPath(path, name)) } }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { null }
                 }
@@ -366,7 +469,7 @@ private fun DirectoryList(
         items(names, key = { it }) { name ->
             val info = metadata[name]
             val folder = info?.directory == true
-            Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { onOpen(child(name)) }
+            Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { onOpen(deviceChildPath(path, name)) }
                 .heightIn(min = 56.dp).padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Icon(when {
@@ -389,9 +492,11 @@ private fun DirectoryList(
     }
 }
 
+private val hexOffsetPattern = Regex("0[xX][0-9a-fA-F]+")
+
 internal fun parseFileOffset(input: String, size: Long): Long? {
     val value = input.trim()
-    val offset = if (value.startsWith("0x", ignoreCase = true)) value.drop(2).toLongOrNull(16)
+    val offset = if (hexOffsetPattern.matches(value)) value.drop(2).toLongOrNull(16)
         else value.toLongOrNull()
     return offset?.takeIf { it in 0 until size }
 }

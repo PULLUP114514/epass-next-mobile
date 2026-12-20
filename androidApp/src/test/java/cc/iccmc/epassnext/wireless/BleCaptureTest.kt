@@ -1,5 +1,6 @@
 package cc.iccmc.epassnext.wireless
 
+import android.bluetooth.BluetoothGatt
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -10,6 +11,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BleCaptureTest {
+    @Test fun livePriorityIsBalancedAfterUnsubscribeEvenWhenCancelled() = runBlocking {
+        val events = mutableListOf<String>()
+        val result = runCatching {
+            withBleNotifications(listOf(UUID.randomUUID()), { _, enable -> events += "notify $enable" },
+                { fail("cleanup failed") }, { priority -> events += "priority $priority"; true }) {
+                throw kotlinx.coroutines.CancellationException("closed")
+            }
+        }
+        assertTrue(result.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        assertEquals(listOf("priority ${BluetoothGatt.CONNECTION_PRIORITY_HIGH}", "notify true",
+            "notify false", "priority ${BluetoothGatt.CONNECTION_PRIORITY_BALANCED}"), events)
+    }
+
+    @Test fun livePriorityIsOptionalAndOnlyRestoredIfAccepted() = runBlocking {
+        for (unavailable in listOf(false, true)) {
+            val requests = mutableListOf<Int>()
+            val result = withBleNotifications(listOf(UUID.randomUUID()), { _, _ -> }, {}, { priority ->
+                requests += priority
+                if (unavailable) throw SecurityException("unavailable")
+                false
+            }) { "subscribed" }
+            assertEquals("subscribed", result)
+            assertEquals(listOf(BluetoothGatt.CONNECTION_PRIORITY_HIGH), requests)
+        }
+    }
+
     @Test fun secondSubscriptionFailureNeverArmsAndCleansInReverse() = runBlocking {
         val bmc = UUID.randomUUID()
         val uart = UUID.randomUUID()
@@ -85,6 +112,52 @@ class BleCaptureTest {
             sendUartBytes(payload, 23) { if (++writes == 2) throw IOException("GATT write failed") }
         }.isFailure)
         assertEquals(2, writes)
+    }
+
+    @Test fun terminalReportsOnlyNewOverrunsAfterTheBurst() = runBlocking {
+        val monitor = UartLossMonitor(initialLost = 900, received = 4096)
+        var queries = 0
+        suspend fun lost() = 2256L.also { queries++ }
+        repeat(5) { assertNull(monitor.poll(4096, ::lost)) }
+        // Short command echoes and active bursts do not generate status traffic.
+        repeat(3) { assertNull(monitor.poll(4200, ::lost)) }
+        assertNull(monitor.poll(70000, ::lost))
+        assertNull(monitor.poll(111171, ::lost))
+        assertEquals(0, queries)
+        assertEquals(1356L, monitor.poll(111171, ::lost))
+        assertNull(monitor.poll(111171, ::lost))
+        assertEquals(1, queries)
+        assertNull(monitor.poll(120000, ::lost))
+        assertNull(monitor.poll(120000, ::lost))
+        assertEquals(2, queries)
+    }
+
+    @Test fun terminalChecksSustainedOutputAndRetriesUnavailableStatus() = runBlocking {
+        val monitor = UartLossMonitor(initialLost = 0, received = 0)
+        var polls = 0
+        val warnings = mutableListOf<Long>()
+        for (tick in 1L..12L) {
+            monitor.poll(tick * 32768) {
+                when (++polls) {
+                    1 -> null
+                    2 -> 120L
+                    else -> 225L
+                }
+            }?.let { warnings += it }
+        }
+        assertEquals(3, polls)
+        assertEquals(listOf(120L, 225L), warnings)
+    }
+
+    @Test fun saturatedTerminalChecksLossOnceTrafficQuietsDown() = runBlocking {
+        val monitor = UartLossMonitor(initialLost = 100L, received = 0L)
+        var queries = 0
+        suspend fun lost() = 500L.also { queries++ }
+        for (tick in 1L..24L) assertNull(monitor.poll(tick * 48000L, ::lost))
+        assertEquals(0, queries)
+        assertEquals(400L, monitor.poll(24L * 48000L, ::lost))
+        assertNull(monitor.poll(24L * 48000L, ::lost))
+        assertEquals(1, queries)
     }
 
     @Test fun firmwareLossAndInitialHistoryAreAccountedSeparately() {

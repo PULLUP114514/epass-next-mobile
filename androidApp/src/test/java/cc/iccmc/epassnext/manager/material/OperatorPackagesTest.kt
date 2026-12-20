@@ -6,6 +6,8 @@ import cc.iccmc.epassnext.manager.model.RemoteMaterialInfo
 import cc.iccmc.epassnext.manager.repository.LibraryDevice
 import cc.iccmc.epassnext.manager.repository.RemotePathStat
 import cc.iccmc.epassnext.operators.OperatorQuery
+import cc.iccmc.epassnext.wireless.WirelessFiles
+import cc.iccmc.epassnext.wireless.sessionFiles
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,6 +15,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.net.SocketException
 import java.nio.file.Files
 import java.security.MessageDigest
 
@@ -56,6 +59,72 @@ class OperatorPackagesTest {
     }
 
     private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    @Test fun rescanRetriesAnInterruptedResponseOnce() = runBlocking {
+        val dev = Device()
+        dev.onRequest = { req ->
+            assertEquals("all", req.getString("storage"))
+            if (dev.actions.size == 1) throw SocketException("Connection reset")
+            JSONObject()
+        }
+        OperatorPackages(dev).rescan()
+        assertEquals(listOf("rescan", "rescan"), dev.actions)
+    }
+
+    @Test fun rescanPropagatesTheSecondInterruption() = runBlocking {
+        val dev = Device()
+        val lost = SocketException("Connection reset")
+        dev.onRequest = {
+            if (dev.actions.size == 1) throw IOException("unexpected end of stream")
+            throw lost
+        }
+        assertSame(lost, runCatching { OperatorPackages(dev).rescan() }.exceptionOrNull())
+        assertEquals(listOf("rescan", "rescan"), dev.actions)
+    }
+
+    @Test fun rescanDoesNotReplayHttpOrDeviceErrors() = runBlocking {
+        for (failure in listOf(IOException("设备 HTTP 504"), WirelessFiles.FileError(16))) {
+            val dev = Device()
+            dev.onRequest = { throw failure }
+            assertSame(failure, runCatching { OperatorPackages(dev).rescan() }.exceptionOrNull())
+            assertEquals(listOf("rescan"), dev.actions)
+        }
+    }
+
+    @Test fun interruptedDeleteIsNeverReplayed() = runBlocking {
+        val dev = Device()
+        val lost = SocketException("Connection reset")
+        dev.onRequest = { throw lost }
+        val item = RemoteMaterialInfo(MaterialInfo("unit-a", "a", "", "", null), MaterialStorage.SD, "any-name")
+        assertSame(lost, runCatching { OperatorPackages(dev).delete(item) }.exceptionOrNull())
+        assertEquals(listOf("delete"), dev.actions)
+    }
+
+    @Test fun canceledRescanDoesNotRetryAfterReset() = runBlocking {
+        val dev = Device()
+        val runner = launch {
+            dev.onRequest = { cancel(); throw SocketException("Connection reset") }
+            OperatorPackages(dev).rescan()
+        }
+        runner.join()
+        assertTrue(runner.isCancelled)
+        assertEquals(listOf("rescan"), dev.actions)
+    }
+
+    @Test fun rescanRechecksTheSessionBeforeSendingAgain() = runBlocking {
+        var selected = true
+        var sent = 0
+        val files = sessionFiles(coroutineContext, { check(selected) }) { _, _ ->
+            sent++
+            selected = false
+            throw SocketException("Connection reset")
+        }
+        val dev = object : LibraryDevice by Device() {
+            override suspend fun operatorCommand(json: String) = files.operatorCommand(json)
+        }
+        assertTrue(runCatching { OperatorPackages(dev).rescan() }.exceptionOrNull() is IllegalStateException)
+        assertEquals(1, sent)
+    }
 
     @Test fun canceledBatchKeepsLeaseAndEndsWithoutReloadOrRescan() = runBlocking {
         val dev = Device()

@@ -72,6 +72,7 @@ class MaterialsViewModel(
     val remoteLoadProgress: StateFlow<RemoteLoadProgress?> = _remoteLoadProgress
 
     private var remoteLoadGeneration = 0
+    private var rescanInProgress = false
 
     private val _isRemoteAvailable = MutableStateFlow(false)
     val isRemoteAvailable: StateFlow<Boolean> = _isRemoteAvailable
@@ -96,6 +97,7 @@ class MaterialsViewModel(
         _isRemoteAvailable.value = device != null
         _error.value = null
         remoteLoadGeneration++
+        rescanInProgress = false
         _activeTransfer.value = null
         _isLoading.value = false
         refreshRemote()
@@ -114,44 +116,48 @@ class MaterialsViewModel(
 
     fun rescanDevice() {
         if (_isLoading.value || batch.running) return
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                withTransferStore { it.packages.rescan() }
-                refreshRemote()
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { _error.value = "板端重扫失败：${e.message}" }
-            finally { _isLoading.value = false }
-        }
+        loadRemote(rescan = true)
     }
 
-    /** 设备切换或用户再次刷新时，丢弃上一次尚未返回的索引请求。 */
-    fun refreshRemote() {
+    fun refreshRemote() = loadRemote(rescan = false)
+
+    private fun loadRemote(rescan: Boolean) {
+        // 重扫结束后会读取新索引，期间的普通刷新不能抢先返回旧目录。
+        if (rescanInProgress) return
         val store = index ?: run {
             _remoteMaterials.value = emptyList()
             _remoteLoadProgress.value = null
             return
         }
         val generation = ++remoteLoadGeneration
+        rescanInProgress = rescan
         viewModelScope.launch {
             _isLoading.value = true
-            _remoteMaterials.value = emptyList()
-            _remoteLoadProgress.value = RemoteLoadProgress(
-                RemoteLoadProgress.Phase.LIST, 0, 0, "扫描素材目录…"
-            )
+            var readingCatalog = false
             try {
+                if (rescan) {
+                    _error.value = null
+                    withTransferStore { it.packages.rescan() }
+                    if (generation != remoteLoadGeneration) return@launch
+                }
+                readingCatalog = true
+                _remoteMaterials.value = emptyList()
+                _remoteLoadProgress.value = RemoteLoadProgress(
+                    RemoteLoadProgress.Phase.LIST, 0, 0, "扫描素材目录…"
+                )
                 val items = withContext(Dispatchers.IO) { store.catalog() }
                 if (generation != remoteLoadGeneration) return@launch
                 _remoteMaterials.value = items
-                _remoteLoadProgress.value = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (generation != remoteLoadGeneration) return@launch
                 Log.e(TAG, "Failed to load remote materials", e)
-
-                _error.value = "加载设备素材失败: ${e.message}"
-                _remoteLoadProgress.value = null
+                _error.value = if (readingCatalog) "加载设备素材失败: ${e.message}" else "板端重扫失败：${e.message}"
             } finally {
                 if (generation == remoteLoadGeneration) {
+                    rescanInProgress = false
+                    _remoteLoadProgress.value = null
                     _isLoading.value = false
                 }
             }

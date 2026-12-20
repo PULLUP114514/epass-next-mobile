@@ -501,21 +501,22 @@ object NextWireless {
         requireNotNull(ble) { "蓝牙未连接" }.monitor(consume)
     }
 
-    internal suspend fun readBleFileFrame(request: ByteArray): ByteArray {
+    internal suspend fun readBleFileFrame(peer: JSONObject, request: ByteArray): ByteArray {
         check(!BootCapture.active && terminalConnection == null) { "蓝牙诊断正在使用此连接" }
         val selected = requireNotNull(ble) { "请先连接蓝牙设备" }
+        check(identity === peer) { "蓝牙设备已改变" }
         check(connected) { "设备身份尚未确认" }
         val reply = selected.readFiles(request)
         check(ble === selected) { "蓝牙设备已改变，读取已停止" }
         return reply
     }
 
-    internal suspend fun monitorTerminal(ready: () -> Unit, consume: (ByteArray) -> Unit) {
+    internal suspend fun monitorTerminal(ready: () -> Unit, onOverrun: (Long) -> Unit, consume: (ByteArray) -> Unit) {
         check(!busy && terminalConnection == null) { "请先完成当前设备操作" }
         val selected = requireNotNull(ble) { "蓝牙未连接" }
         terminalConnection = selected
         try {
-            selected.monitorUart(ready, consume)
+            selected.monitorUart(ready, onOverrun, consume)
         } finally {
             if (terminalConnection === selected) terminalConnection = null
         }
@@ -547,7 +548,10 @@ object NextWireless {
     private suspend fun attach(origin: String, token: String, route: WifiRoute, label: String, peer: NextBle): ManagementHttp {
         try {
             val http = ManagementHttp(origin, token, route)
-            val caps = http.confirmAccess()
+            val caps = http.confirmAccess {
+                check(ble === peer && identity != null) { "蓝牙设备已改变" }
+                check(http.available) { "连接过程中手机网络已改变" }
+            }
             check(caps.optInt("protocol") == 1) { "目标没有提供 Next 管理协议" }
             check(!route.lost.isCompleted) { "连接过程中手机网络已改变" }
             check(ble === peer && identity != null) { "蓝牙设备已改变" }

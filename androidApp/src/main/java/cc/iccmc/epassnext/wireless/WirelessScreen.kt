@@ -161,7 +161,7 @@ fun WirelessToolPage(tool: String, back: () -> Unit) {
         return
     }
     val session = NextWireless
-    if (tool == "files" && session.connected) { DeviceFilesPage(); return }
+    if (tool == "files") { DeviceFilesPage(); return }
     val pageScroll = rememberScrollState()
     val pageScope = rememberCoroutineScope()
     val source = rememberRepositorySource()

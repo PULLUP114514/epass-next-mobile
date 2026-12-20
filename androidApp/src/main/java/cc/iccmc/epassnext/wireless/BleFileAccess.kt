@@ -14,14 +14,13 @@ internal suspend fun readBleCatalog(peer: JSONObject): JSONObject =
 
 internal suspend fun <T> withBleFiles(peer: JSONObject, action: (WirelessFiles) -> T): T =
     withContext(Dispatchers.IO) {
-        val parent = currentCoroutineContext().minusKey(ContinuationInterceptor)
         fun checkPeer() {
-            parent.ensureActive()
             check(NextWireless.identity === peer) { "蓝牙设备已改变" }
         }
+        val parent = currentCoroutineContext().minusKey(ContinuationInterceptor)
+        parent.ensureActive()
         checkPeer()
-        action(WirelessFiles { request ->
-            checkPeer()
-            runBlocking(parent) { NextWireless.readBleFileFrame(request) }.also { checkPeer() }
+        action(sessionFiles(parent, ::checkPeer) { context, request ->
+            runBlocking(context) { NextWireless.readBleFileFrame(peer, request) }
         })
     }

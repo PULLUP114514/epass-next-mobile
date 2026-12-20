@@ -66,8 +66,48 @@ class TerminalInputTest {
         applyFrame()
         edit(CommitTextCommand("a", 1))
         applyFrame()
+        input.clearIfIdle(displayed)
+        applyFrame()
         edit(CommitTextCommand("b", 1))
         assertEquals(listOf("a", "a", "a", "b"), sent)
+    }
+
+    @Test fun typingAcrossFramesKeepsTheImeBufferUntilIdle() {
+        val placeholder = displayed
+        val burst = "echo 9273x"
+        burst.forEachIndexed { index, c ->
+            val previous = displayed
+            edit(CommitTextCommand(c.toString(), 1))
+            input.clearIfIdle(previous)
+            applyFrame()
+            assertEquals(placeholder.text + burst.take(index + 1), displayed.text)
+            assertEquals(burst.take(index + 1), sent.joinToString(""))
+        }
+        input.clearIfIdle(displayed)
+        applyFrame()
+        assertEquals(placeholder, displayed)
+        edit(CommitTextCommand(burst, 1))
+        assertEquals(burst.repeat(2), sent.joinToString(""))
+    }
+
+    @Test fun composingSurvivesAnIdlePeriodAfterTyping() {
+        edit(CommitTextCommand("a", 1))
+        applyFrame()
+        edit(SetComposingTextCommand("ni", 1))
+        applyFrame()
+        input.clearIfIdle(displayed)
+        applyFrame()
+        assertEquals("ni", displayed.text.takeLast(2))
+        edit(CommitTextCommand("你", 1))
+        assertEquals(listOf("a", "你"), sent)
+    }
+
+    @Test fun deletingAndRetypingInOneFrameStillSendsBothEdits() {
+        edit(CommitTextCommand("a", 1))
+        applyFrame()
+        edit(DeleteSurroundingTextCommand(1, 0))
+        edit(CommitTextCommand("a", 1))
+        assertEquals(listOf("a", "\u007f", "a"), sent)
     }
 
     @Test fun composingTextIsSentOnlyWhenCommitted() {

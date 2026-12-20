@@ -21,6 +21,26 @@ import cc.iccmc.epassnext.wireless.DiagnosticsDialog
 import androidx.compose.runtime.saveable.rememberSaveable
 
 @Composable
+internal fun ForgetBondButton(deviceId: String, enabled: Boolean, onConfirm: () -> Unit) {
+    var confirming by remember(deviceId) { mutableStateOf(false) }
+    TextButton(enabled = enabled && deviceId.isNotBlank(), onClick = { confirming = true }) {
+        Text("忘记绑定")
+    }
+    if (confirming) AlertDialog(
+        onDismissRequest = { confirming = false },
+        title = { Text("忘记此设备的绑定？") },
+        text = { Text("将断开与 $deviceId 的连接，并清除本机保存的绑定。下次连接时需要重新配对。") },
+        confirmButton = {
+            TextButton(enabled = enabled, onClick = {
+                confirming = false
+                onConfirm()
+            }) { Text("确认忘记") }
+        },
+        dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } },
+    )
+}
+
+@Composable
 fun HomeScreen(
     onTools: () -> Unit, onSettings: () -> Unit, onFiles: () -> Unit,
     onLogo: () -> Unit, onOta: () -> Unit, onWirelessTerminal: () -> Unit,
@@ -130,9 +150,12 @@ fun HomeScreen(
                                     renameInput = NextWireless.deviceAlias
                                     renameDialog = true
                                 }) { Text("改名") }
-                                TextButton(enabled = !NextWireless.busy, onClick = {
-                                    NextWireless.forgetLocalBond(activity)
-                                }) { Text("忘记绑定") }
+                                val deviceId = it.optString("device_id")
+                                ForgetBondButton(deviceId, enabled = !NextWireless.busy) {
+                                    if (!NextWireless.busy && NextWireless.identity?.optString("device_id") == deviceId) {
+                                        NextWireless.forgetLocalBond(activity)
+                                    }
+                                }
                             }
                         }
                     }

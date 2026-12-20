@@ -5,16 +5,25 @@ import cc.iccmc.epassnext.operators.OperatorQuery
 import kotlin.random.Random
 
 /** Next EFS1 over an authenticated /v1/files request. */
-class WirelessFiles(private val batch: (() -> Batch)?, private val exchange: (ByteArray) -> ByteArray) {
+class WirelessFiles(
+    private val batch: (() -> Batch)?,
+    private val uploadControl: UploadControl?,
+    private val exchange: (ByteArray) -> ByteArray,
+) {
+    constructor(batch: (() -> Batch)?, exchange: (ByteArray) -> ByteArray) : this(batch, null, exchange)
     constructor(exchange: (ByteArray) -> ByteArray) : this(null, exchange)
+
+    /** Only the exclusive create and rollback of our own temporary file may outlive cancellation. */
+    class UploadControl(val create: (ByteArray) -> ByteArray, val discard: (ByteArray) -> ByteArray)
 
     class Batch(val frameSize: Int, val count: Int, val exchange: (ByteArray, Int) -> ByteArray)
     private data class Reply(val data: ByteArray, val next: Long)
     class FileError(val errno: Long) : IllegalStateException("设备文件服务错误 errno=$errno")
 
-    private fun call(op: Int, path: String, offset: Long = 0, count: Int = 0, data: ByteArray = byteArrayOf()): Reply {
+    private fun call(op: Int, path: String, offset: Long = 0, count: Int = 0, data: ByteArray = byteArrayOf(),
+                     send: (ByteArray) -> ByteArray = exchange): Reply {
         val request = packet(op, path, offset, count, data, 1948)
-        return decode(request, exchange(request), 1948)
+        return decode(request, send(request), 1948)
     }
 
     private fun packet(op: Int, path: String, offset: Long, count: Int, data: ByteArray, limit: Int): ByteArray {
@@ -272,14 +281,15 @@ class WirelessFiles(private val batch: (() -> Batch)?, private val exchange: (By
         val block = 1916 - temporary.encodeToByteArray().size
         require(block > 0 && temporary.encodeToByteArray().size + path.encodeToByteArray().size <= 1916) { "设备文件路径太长" }
         val window = if (size > block) batch?.invoke() else null
-        call(11, temporary)
+        // A failed exclusive create does not give us ownership of this path.
+        call(11, temporary, send = uploadControl?.create ?: exchange)
         try {
             writeContents(temporary, size, window?.frameSize ?: 1948, window?.count ?: 1,
                 window?.exchange ?: { _, _ -> error("没有批量传输通道") },
                 source, progress, verifyReadback = true)
             rename(temporary, path)
         } catch (failure: Exception) {
-            runCatching { call(6, temporary) }
+            runCatching { call(6, temporary, send = uploadControl?.discard ?: exchange) }
             throw failure
         }
     }

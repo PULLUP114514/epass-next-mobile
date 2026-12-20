@@ -80,6 +80,32 @@ internal class BleLiveStream(private val consume: (Boolean, ByteArray) -> Unit) 
     }
 }
 
+internal class UartLossMonitor(private val initialLost: Long, received: Long) {
+    private var lastChecked = received
+    private var lastSeen = received
+    private var busyTicks = 0
+    private var reported = initialLost
+
+    suspend fun poll(received: Long, readLost: suspend () -> Long?): Long? {
+        val newBytes = received - lastSeen
+        lastSeen = received
+        // At 500 kbaud, notifications can starve the ATT response. A timed-out
+        // status request closes the whole link, including the terminal.
+        if (newBytes > 32 * 1024) {
+            busyTicks = 0
+            return null
+        }
+        // Skip short echoes. Check after a pause or every four moderate ticks.
+        if (received - lastChecked < 1024 || (newBytes > 0 && ++busyTicks < 4)) return null
+        busyTicks = 0
+        val lost = readLost() ?: return null
+        lastChecked = received
+        if (lost <= reported) return null
+        reported = lost
+        return lost - initialLost
+    }
+}
+
 internal data class BleBootCounters(val uart: Long, val lost: Long, val log: Long) {
     companion object {
         fun parse(response: String): BleBootCounters {
@@ -119,9 +145,13 @@ internal suspend fun <T> withBleNotifications(
     ids: List<UUID>,
     configure: suspend (UUID, Boolean) -> Unit,
     onCleanupFailure: () -> Unit,
+    requestPriority: (Int) -> Boolean = { false },
     action: suspend () -> T,
 ): T {
     val attempted = mutableListOf<UUID>()
+    // At 500 kbaud a 4 KiB UART buffer holds about 82 ms of output.
+    // A priority request is advisory. Unsupported phones can still subscribe.
+    val boosted = runCatching { requestPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }.getOrDefault(false)
     try {
         withContext(NonCancellable) {
             for (id in ids) {
@@ -134,6 +164,7 @@ internal suspend fun <T> withBleNotifications(
     } finally {
         withContext(NonCancellable) {
             val cleaned = attempted.asReversed().map { runCatching { configure(it, false) }.isSuccess }.all { it }
+            if (boosted) runCatching { requestPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
             if (!cleaned) onCleanupFailure()
         }
     }
@@ -266,7 +297,8 @@ internal class NextBle(private val onDisconnect: (NextBle) -> Unit) {
     suspend fun otaStatus() = link().otaStatus()
     suspend fun sendOtaFrame(frame: ByteArray) = link().sendOtaFrame(frame)
     suspend fun monitor(consume: (Boolean, ByteArray) -> Unit) = link().monitor(consume)
-    suspend fun monitorUart(ready: () -> Unit, consume: (ByteArray) -> Unit) = link().monitorUart(ready, consume)
+    suspend fun monitorUart(ready: () -> Unit, onOverrun: (Long) -> Unit, consume: (ByteArray) -> Unit) =
+        link().monitorUart(ready, onOverrun, consume)
     suspend fun writeUart(data: ByteArray) = link().writeUart(data)
     suspend fun captureBoot(onChunk: (Boolean, ByteArray) -> Unit, onArmed: () -> Unit, finish: Deferred<Unit>) =
         link().captureBoot(onChunk, onArmed, finish)
@@ -644,7 +676,8 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
     ): T {
         live = stream
         try {
-            return withBleNotifications(ids, configure, { close(); onDisconnect(this) }, action)
+            return withBleNotifications(ids, configure, { close(); onDisconnect(this) },
+                requestPriority = { gatt?.requestConnectionPriority(it) == true }, action = action)
         } finally {
             stream.end()
             live = null
@@ -694,14 +727,35 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
             } finally { mutex.unlock() }
         }
 
-    suspend fun monitorUart(ready: () -> Unit, consume: (ByteArray) -> Unit): Unit = ownSubscriptions {
+    private suspend fun uartLost(): Long? = try {
+        // Finish an in-flight ATT request before unsubscribing when the user leaves.
+        BleBootCounters.parse(withContext(NonCancellable) { command("status") }).lost
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: IllegalStateException) {
+        null // Older firmware may not expose counters.
+    }
+
+    suspend fun monitorUart(ready: () -> Unit, onOverrun: (Long) -> Unit, consume: (ByteArray) -> Unit): Unit = ownSubscriptions {
         val stream = BleLiveStream { bmc, bytes -> if (!bmc) consume(bytes) }
         withLiveStream(listOf(uartId), stream, { id, enable -> mutex.withLock { subscribe(id, enable) } }) {
+            // Let the BMC advance stale history before measuring this session.
+            delay(100)
+            val monitor = uartLost()?.let { UartLossMonitor(it, stream.uartBytes) }
+            currentCoroutineContext().ensureActive()
             if (stream.failure.isCompleted) throw stream.failure.await()
             terminal = stream
             try {
-                ready()
-                throw stream.failure.await()
+                coroutineScope {
+                    if (monitor != null) launch {
+                        while (isActive) {
+                            delay(1000)
+                            monitor.poll(stream.uartBytes, ::uartLost)?.let(onOverrun)
+                        }
+                    }
+                    ready()
+                    throw stream.failure.await()
+                }
             } finally { terminal = null }
         }
     }
