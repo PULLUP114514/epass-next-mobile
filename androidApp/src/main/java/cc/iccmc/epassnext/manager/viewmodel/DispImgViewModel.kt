@@ -287,8 +287,11 @@ class DispImgViewModel(
             _isLoading.value = true
             _error.value = null
             try {
-                val warning = withContext(Dispatchers.IO) { s.delete(name) }
+                val known = _cardMeta.value[name]?.digest
+                val warning = withContext(Dispatchers.IO) { s.delete(name, known) }
                 if (s === store) {
+                    refreshGeneration++
+                    if (_preview.value?.path == "/dispimg/$name") _preview.value = null
                     warning?.let { _error.value = FileFailure("删除后重扫", "/dispimg/$name", it) }
                     _cardMeta.update { it - name }
                     _images.update { list -> list.filterNot { it.name == name } }

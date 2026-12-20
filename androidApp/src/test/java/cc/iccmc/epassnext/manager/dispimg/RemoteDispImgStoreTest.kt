@@ -23,6 +23,8 @@ class RemoteDispImgStoreTest {
         var available = 32L * 1024 * 1024
         var failRescan = false
         var failWrite = false
+        var competing: ByteArray? = null
+        private val uploads = mutableMapOf<String, String>()
         var creates = 0
 
         fun makeJpeg(width: Int, height: Int, fillByte: Byte = 0x42): ByteArray {
@@ -130,6 +132,33 @@ class RemoteDispImgStoreTest {
                     reloadCount++
                     reply(errno = if (failRescan) 5 else 0)
                 }
+                20 -> {
+                    creates++
+                    if (path in files) return@WirelessFiles reply(errno = 17)
+                    val dest = extra.decodeToString()
+                    files[path] = byteArrayOf()
+                    uploads[path] = dest
+                    val old = files[dest]
+                    if (old == null) reply() else {
+                        val stat = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+                            .putLong(old.size.toLong()).putLong(100L).putInt(0x81A4).array()
+                        reply(amount = 20, payload = stat)
+                    }
+                }
+                21 -> {
+                    val dest = uploads.getValue(path)
+                    competing?.let { files[dest] = it }
+                    if (dest in files) reply(errno = 116) else {
+                        files[dest] = checkNotNull(files.remove(path))
+                        uploads.remove(path)
+                        reply()
+                    }
+                }
+                22 -> {
+                    checkNotNull(uploads.remove(path))
+                    files.remove(path)
+                    reply()
+                }
                 11 -> {
                     creates++
                     if (path in files) reply(errno = 17)
@@ -234,7 +263,7 @@ class RemoteDispImgStoreTest {
             val cacheDir = temp.newFolder()
             val store = RemoteDispImgStore(cacheDir, board.transport())
             board.failWrite = true
-            val e = runCatching { store.upload("old.jpg", ByteArray(size)) }.exceptionOrNull()
+            val e = runCatching { store.upload("new.jpg", ByteArray(size)) }.exceptionOrNull()
             assertEquals(28L, (e as WirelessFiles.FileError).errno)
             assertEquals(1, board.creates)
             assertEquals(if (size > 65536) 1 else 0, board.bulkCalls)
@@ -242,6 +271,39 @@ class RemoteDispImgStoreTest {
             assertArrayEquals(old, board.files["/dispimg/old.jpg"])
             assertEquals(0, board.reloadCount)
             assertTrue(cacheDir.list()!!.isEmpty())
+        }
+    }
+
+    @Test fun duplicateNameBeforeOrDuringUploadCannotOverwriteAnExistingImage() = runBlocking {
+        for (size in listOf(65536, 65537)) for (late in listOf(false, true)) {
+            val board = FakeBoard()
+            val original = byteArrayOf(42)
+            if (late) board.competing = original else board.files["/dispimg/same.jpg"] = original
+            val store = RemoteDispImgStore(temp.newFolder(), board.transport())
+            val error = runCatching { store.upload("same.jpg", ByteArray(size)) }.exceptionOrNull()
+            assertTrue(error is IllegalStateException)
+            assertEquals(setOf("/dispimg/same.jpg"), board.files.keys)
+            assertArrayEquals(original, board.files["/dispimg/same.jpg"])
+            assertEquals(0, board.reloadCount)
+        }
+    }
+
+    @Test fun deleteAfterRestartClearsDigestCachesAndUnsupportedPreview() = runBlocking {
+        for (name in listOf("picture.jpg", "picture.gif")) {
+            val root = temp.newFolder()
+            val board = FakeBoard()
+            val bytes = board.makeJpeg(720, 1280)
+            board.files["/dispimg/$name"] = bytes
+            val store = RemoteDispImgStore(root, board.transport())
+            val thumb = store.loadCardMeta(name).thumbFile
+            val full = store.fetchFullFile(name)
+            assertTrue(full.exists())
+            if (name.endsWith(".jpg")) assertTrue(thumb!!.exists())
+            val reopened = RemoteDispImgStore(root, board.transport())
+            assertNull(reopened.delete(name))
+            assertFalse(full.exists())
+            assertFalse(thumb?.exists() == true)
+            assertFalse(root.walkTopDown().any { it.isFile })
         }
     }
 

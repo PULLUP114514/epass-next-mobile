@@ -24,6 +24,7 @@ import java.security.MessageDigest
 class RemoteDispImgStore internal constructor(
     cacheRoot: File,
     private val transport: Transport,
+    private val deviceId: String = "",
 ) {
     internal interface Transport {
         suspend fun <T> control(action: (WirelessFiles) -> T): T
@@ -40,6 +41,7 @@ class RemoteDispImgStore internal constructor(
 
     constructor(context: Context, peer: JSONObject, cacheRoot: File) : this(
         cacheRoot = cacheRoot,
+        deviceId = peer.getString("device_id"),
         transport = object : Transport {
             override suspend fun <T> control(action: (WirelessFiles) -> T): T {
                 val activeWifi = NextWireless.current
@@ -68,7 +70,18 @@ class RemoteDispImgStore internal constructor(
 
     private val thumbDir = File(cacheRoot, "dispimg-thumbs-v1")
     private val fullDir = File(cacheRoot, "dispimg-full-v1")
-    private val metaLoads = Semaphore(2)
+    // Do not let an in-flight thumbnail write repopulate the cache after deletion.
+    private val metaLoads = Semaphore(1)
+    private val index = File(cacheRoot, "dispimg-refs-v1")
+
+    private fun reference(name: String) =
+        File(index, sha256Hex("$deviceId/$name".encodeToByteArray()))
+
+    private fun rememberPreview(name: String, digest: String) {
+        // Devices without a thumbnail decoder (e.g. GIF) cannot return a
+        // content address when we later delete the image after a restart.
+        writeAtomically(index, reference(name).name, digest.encodeToByteArray(), 64 * 4096L)
+    }
 
     suspend fun list(): List<DispImgInfo> {
         val names = try {
@@ -127,7 +140,25 @@ class RemoteDispImgStore internal constructor(
         }
         val digest = sha256Hex(bytes)
         fun publish(files: WirelessFiles) {
-            files.writeAtomic(remotePath, bytes, onProgress)
+            val upload = try {
+                files.beginUpload(remotePath, guarded = true)
+            } catch (e: WirelessFiles.FileError) {
+                if (e.errno == 38L || e.errno == 22L)
+                    throw IllegalStateException("设备不支持安全新增，请更新 BMC 和文件服务", e)
+                throw e
+            }
+            try {
+                check(upload.original == null) { "设备已有同名图片，请刷新后重新添加" }
+                files.writeAtomicFrom(upload, bytes.size.toLong(), { offset, count ->
+                    bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
+                }, {}, onProgress)
+            } catch (e: WirelessFiles.FileError) {
+                if (e.errno == 116L || e.errno == 17L)
+                    throw IllegalStateException("新增图片时名称冲突，原图已保留，请刷新后重试", e)
+                throw e
+            } finally {
+                runCatching { upload.discard() }
+            }
         }
         val sent = if (!needsFileWifi(bytes.size.toLong())) {
             try {
@@ -152,6 +183,7 @@ class RemoteDispImgStore internal constructor(
         val ext = name.substringAfterLast('.', "jpg").lowercase()
         if (bytes.size <= MAX_CACHED_FULL_FILE) {
             try {
+                rememberPreview(name, digest)
                 writeAtomically(fullDir, "$digest.$ext", bytes, FULL_CACHE_LIMIT)
             } catch (_: Exception) {
                 warnings.add("手机原图未缓存")
@@ -178,10 +210,31 @@ class RemoteDispImgStore internal constructor(
         "设备重扫未确认，请刷新重试"
     }
 
-    suspend fun delete(name: String): String? {
+    suspend fun delete(name: String, knownDigest: String? = null): String? = metaLoads.withPermit {
         require(isValidDispImgName(name)) { "无效的扩列图文件名" }
-        transport.control { it.remove("/dispimg/$name") }
-        return rescan()?.let { "已删除，$it" }
+        val remote = "/dispimg/$name"
+        val cachedDigest = runCatching { reference(name).readText() }.getOrNull()
+        val actual = transport.control { files ->
+            val digest = try {
+                THUMB_PATH.matchEntire(files.operatorArtifact(OperatorQuery.Thumbnail, remote))?.groupValues?.get(1)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) { null }
+            files.remove(remote)
+            digest
+        }
+        val warnings = mutableListOf<String>()
+        try {
+            val digests = setOfNotNull(actual, knownDigest, cachedDigest).filter { it.matches(Regex("[0-9a-f]{64}")) }
+            val cached = digests.flatMap { digest ->
+                FORMATS.map { File(fullDir, "$digest.$it") } + File(thumbDir, "$digest.jpg")
+            } + reference(name)
+            if (cached.map { !it.exists() || it.delete() }.any { !it }) warnings.add("手机缓存未清理完整")
+        } catch (_: Exception) {
+            warnings.add("手机缓存未清理完整")
+        }
+        rescan()?.let(warnings::add)
+        warnings.takeIf { it.isNotEmpty() }?.joinToString("，", "已删除，")
     }
 
     suspend fun fetchFullFile(
@@ -228,12 +281,8 @@ class RemoteDispImgStore internal constructor(
         if (resolvedDigest != null) {
             check(actualDigest == resolvedDigest) { "扩列图在下载期间已变更，请重试" }
         }
-        return if (bytes.size <= MAX_CACHED_FULL_FILE) {
-            writeAtomically(fullDir, "$actualDigest.$ext", bytes, FULL_CACHE_LIMIT)
-        } else {
-            check(fullDir.isDirectory || fullDir.mkdirs() || fullDir.isDirectory) { "无法创建预览目录" }
-            File.createTempFile("preview-", ".$ext", fullDir).apply { writeBytes(bytes) }
-        }
+        rememberPreview(name, actualDigest)
+        return writeAtomically(fullDir, "$actualDigest.$ext", bytes, FULL_CACHE_LIMIT)
     }
 
     private fun cachedThumb(digest: String): File? =
