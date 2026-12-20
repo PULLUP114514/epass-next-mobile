@@ -13,7 +13,6 @@ import cc.iccmc.epassnext.manager.model.OverlayType
 import cc.iccmc.epassnext.manager.model.TransitionConfig
 import cc.iccmc.epassnext.manager.model.TransitionType
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -39,7 +38,7 @@ data class MaterialBuildRequest(
 
 class MaterialVideoExporter(context: Context) {
     private val appContext = context.applicationContext
-    private val root = File(appContext.filesDir, "materials")
+    private val store = LocalMaterialStore(appContext)
 
     suspend fun createMaterial(
         request: MaterialBuildRequest,
@@ -47,15 +46,7 @@ class MaterialVideoExporter(context: Context) {
     ): String {
         validateRequest(request)
         val uuid = UUID.randomUUID().toString()
-        val materialDir = withContext(Dispatchers.IO) {
-            File(root, uuid).also { dir ->
-                if (!dir.mkdirs()) {
-                    throw IllegalStateException("无法创建素材目录")
-                }
-            }
-        }
-
-        try {
+        store.generate(uuid) { materialDir ->
             val transcoder = MaterialTranscoder(appContext)
             onProgress(STAGE_LOOP, 0f)
             val loopFile = File(materialDir, LOOP_FILE)
@@ -97,14 +88,9 @@ class MaterialVideoExporter(context: Context) {
                     iconFileName = iconFileName,
                 )
             }
-            onProgress(STAGE_DONE, 1f)
-            return uuid
-        } catch (e: Exception) {
-            withContext(NonCancellable + Dispatchers.IO) {
-                materialDir.deleteRecursively()
-            }
-            throw e
         }
+        onProgress(STAGE_DONE, 1f)
+        return uuid
     }
 
     private fun validateRequest(request: MaterialBuildRequest) {
