@@ -46,6 +46,17 @@ internal fun readLocal(context: Context, uri: Uri, limit: Int): ByteArray {
     }
 }
 
+internal data class PendingBoot(val owner: String, val session: Long, val command: String) {
+    fun confirmed(device: String, status: String): Boolean {
+        val fields = status.split(' ')
+        fun field(key: String) = fields.singleOrNull { it.startsWith("$key=") }?.substringAfter('=')
+        return owner == device && session > 0 && field("session")?.toLongOrNull() == session &&
+            field("state") == "4" && field("pending") == "0" && field("requested") == "0" &&
+            field("error") == "0" && field("finished") == "1" &&
+            field("bmc_committed") == (if (command == "ota-reboot") "1" else "0")
+    }
+}
+
 object NextWireless {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var ble: NextBle? = null
@@ -93,6 +104,7 @@ object NextWireless {
     internal val busy get() = working || BootCapture.active
     internal var progress by mutableStateOf<OtaProgress?>(null)
         private set
+    private val boots = mutableMapOf<String, PendingBoot>()
     internal var reboot by mutableStateOf<String?>(null)
         private set
     internal val connected get() = identity != null
@@ -226,12 +238,32 @@ object NextWireless {
             deviceAlias = connection.hello?.displayName ?: target.label
             nearby = emptyList()
             battery = describePower(connection.command("power-status"))
+            boots[id]?.let { pending ->
+                try {
+                    val status = connection.command("ota-status")
+                    check(ble === connection)
+                    if (pending.confirmed(id, status)) {
+                        reboot = pending.command
+                        firmware.message = "上次提交已确认，可启动新固件"
+                    } else if ("finished=0" in status.split(' ')) {
+                        boots.remove(id)
+                        firmware.message = "上次提交状态已改变，请检查固件版本"
+                    } else {
+                        firmware.message = "无法确认上次提交的会话，请检查设备状态后重连"
+                    }
+                } catch (e: CancellationException) {
+                    if (e !is TimeoutCancellationException) throw e
+                    firmware.message = "上次提交状态查询超时，请重连"
+                } catch (_: Exception) {
+                    firmware.message = "上次提交状态未确认，请重连"
+                }
+            }
             automaticClock = automaticClockMessage { syncWirelessClock(false, connection::command) }
             return "蓝牙管理已连接"
         } catch (failure: Throwable) {
             pairingPrompt = null
             connection.close()
-            ble = null; identity = null; deviceAlias = ""
+            ble = null; identity = null; reboot = null; deviceAlias = ""
             if (target.known && failure !is CancellationException) nearby = nearby.withKnownDevices(context)
             throw failure
         }
@@ -644,16 +676,24 @@ object NextWireless {
     private suspend fun uploadFirmware(context: Context, peer: NextBle, images: List<OtaImage>,
                                        preferWifi: Boolean, autoBoot: Boolean): String {
         check(ble === peer) { "设备已改变，请重新选择" }
-        reboot = null
+        val owner = requireNotNull(identity).getString("device_id")
+        check(boots[owner] == null && reboot == null) { "已有待启动的固件，请先确认并启动新固件" }
+        val cmd = if (images.any { it.target == OtaTarget.BMC }) "ota-reboot" else "boot"
+        var lastSession = 0L
         var lastReport = 0L
         var stage: OtaStage? = null
         suspend fun upload(wifi: ManagementHttp?) {
             check(ble === peer) { "设备已改变" }
             installImages(AndroidOtaLink(wifi, peer), images, stage = {
                 stage = it
+                if (it == OtaStage.Committed) {
+                    boots[owner] = PendingBoot(owner, lastSession, cmd)
+                    if (ble === peer) reboot = cmd
+                }
                 progress = null
                 firmware.message = it.message
             }) { update ->
+                lastSession = update.session
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastReport >= 250 || update.received == update.total || update.received == 0) {
                     progress = update
@@ -668,7 +708,6 @@ object NextWireless {
             val message = stage?.interrupted ?: throw e
             throw IllegalStateException("$message\n${e.message.orEmpty()}", e)
         }
-        val cmd = if (images.any { it.target == OtaTarget.BMC }) "ota-reboot" else "boot"
         check(ble === peer) { "固件已提交，连接已断开，请重连检查版本" }
         if (!autoBoot) {
             reboot = cmd
@@ -677,6 +716,8 @@ object NextWireless {
         firmware.message = "固件已提交，正在重启…"
         return try {
             peer.command(cmd)
+            boots.remove(owner)
+            if (ble === peer) reboot = null
             "固件已提交，已请求重启。启动后请重新连接检查版本。"
         } catch (_: Exception) {
             "固件已提交，未收到重启确认。请重新连接检查版本。"
@@ -685,8 +726,16 @@ object NextWireless {
 
     internal fun bootUpdated() = perform(firmware, "正在启动新固件…") {
         val cmd = requireNotNull(reboot)
-        requireNotNull(ble) { "请先连接完成更新的设备" }.command(cmd)
-        reboot = null
+        val selected = requireNotNull(ble) { "请先连接完成更新的设备" }
+        val id = requireNotNull(identity).getString("device_id")
+        val pending = requireNotNull(boots[id]) { "请重新连接完成更新的设备" }
+        val status = selected.command("ota-status")
+        check(ble === selected && pending.command == cmd && pending.confirmed(id, status)) {
+            "设备或提交状态已改变，请重连核对"
+        }
+        selected.command(cmd)
+        boots.remove(id)
+        if (ble === selected) reboot = null
         "已发送启动命令"
     }
 }

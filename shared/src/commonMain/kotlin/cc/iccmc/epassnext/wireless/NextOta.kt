@@ -13,7 +13,14 @@ enum class OtaTarget(val wire: Int, val limit: Int, val title: String) {
         when (this) {
             BOOT -> validateBootFit(bytes)
             ROOTFS -> require(bytes.size % (128 shl 10) == 0 && bytes.le(0, 4) == 0x23494255L) { "根文件系统需要按 128 KiB 对齐的 UBI 镜像" }
-            BMC -> require(bytes.size >= 288 && bytes[0].toInt() and 255 == 0xe9) { "请选择 ESP 应用镜像" }
+            BMC -> {
+                // ESP32-C3 image header (24), first segment header (8), esp_app_desc_t (256).
+                val project = "epass_bmc".encodeToByteArray().copyOf(32)
+                require(bytes.size >= 288 && bytes.le(0, 1) == 0xe9L && bytes.le(12, 2) == 5L &&
+                    bytes.le(32, 4) == 0xabcd5432L && bytes.copyOfRange(80, 112).contentEquals(project)) {
+                    "请选择 ESP32-C3 的 epass_bmc.bin 应用镜像，请勿选择 bootloader.bin"
+                }
+            }
             OPENSBI -> {
                 val total = bytes.takeIf { it.size >= 40 }?.let {
                     (4..7).fold(0) { size, index -> (size shl 8) or (it[index].toInt() and 255) }
@@ -29,7 +36,7 @@ class OtaImage(val target: OtaTarget, val data: ByteArray, val sha256: ByteArray
     init { target.validate(data); require(sha256.size == 32) }
 }
 
-data class OtaProgress(val target: OtaTarget, val received: Int, val durable: Int, val total: Int)
+data class OtaProgress(val target: OtaTarget, val received: Int, val durable: Int, val total: Int, val session: Long = 0)
 
 /** A phase starts before its first command, independently of acknowledged byte counts. */
 sealed class OtaStage(val message: String, val interrupted: String) {
@@ -145,7 +152,7 @@ suspend fun installImages(link: OtaLink, images: List<OtaImage>, stage: (OtaStag
                 (!end || (ack.state == 4 && ack.durable == data.size))) {
                 "OTA 确认的会话、进度或持久化字节不符"
             }
-            progress(OtaProgress(item.target, offset, ack.durable, data.size))
+            progress(OtaProgress(item.target, offset, ack.durable, data.size, session))
         }
         val begin = ByteArray(40)
         begin.setLE(0, 4, data.size.toLong())

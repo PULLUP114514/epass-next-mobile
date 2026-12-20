@@ -263,7 +263,7 @@ internal fun OtaControls() {
                 FilterChip(!wifi, { wifi = false }, { Text("蓝牙") }, enabled = !session.busy)
             }
         }
-        Action("通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 升级", file != null) { confirm = true }
+        Action("通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 升级", file != null && session.reboot == null) { confirm = true }
         if (session.reboot != null) Action("启动新固件") { session.bootUpdated() }
     }
 }

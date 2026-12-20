@@ -26,7 +26,7 @@ class ReleaseBundleTest {
             {"id":"drm_app","package":"epass-drm-app","name":"主界面","version":"2-r0",
              "compatibility":{"platforms":["srgncity"],"arch":["riscv64"],"abi":[$componentAbi]}}]}""".encodeToByteArray()
         val images = mapOf(
-            "bmc" to ("esp/epass_bmc.bin" to ByteArray(512).apply { this[0] = 0xe9.toByte() }),
+            "bmc" to ("esp/epass_bmc.bin" to bmcImage()),
             "boot" to ("boot.itb" to testBootFit()),
             "rootfs" to ("rootfs.ubi" to "UBI#".encodeToByteArray().copyOf(131072)),
         ).filterKeys { it != omitted }
