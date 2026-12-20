@@ -38,6 +38,8 @@ class DeviceFileRulesTest {
         assertNotNull(uploadPathError(path + "b"))
         assertTrue(validDevicePath(path + "b"))
         assertNotNull(uploadPathError("/"))
+        assertNotNull(uploadPathError("/root/.epass-upload-abc"))
+        assertNull(uploadPathError("/root/.epass-upload-notes"))
     }
 
     @Test fun portableComparisonChecksBothAliasOrdersWithoutBanningTildes() {
@@ -89,7 +91,12 @@ class DeviceFileRulesTest {
                     }
                     body = ByteBuffer.allocate(20).order(LITTLE_ENDIAN).putInt(16, mode).array()
                 }
-                11, 6, 7, 5 -> Unit
+                20 -> {
+                    val dest = frame.decodeToString(32 + header.getInt(28))
+                    if (dest.substringAfterLast('/') in entries)
+                        body = ByteBuffer.allocate(20).order(LITTLE_ENDIAN).putInt(16, 0x8000).array()
+                }
+                22, 21, 5 -> Unit
                 else -> fail("Unexpected request $op")
             }
             reply.putInt(24, body.size)
@@ -118,23 +125,23 @@ class DeviceFileRulesTest {
         val path = "/sd/test"
         fun prepare() = device.files.run { confirmDeviceUpload(beginDeviceUpload(path)) }
         val target = prepare()
-        assertEquals(11, device.ops.first()) // Pin the removable volume before the first listing.
+        assertEquals(20, device.ops.first()) // Pin the removable volume before the first listing.
         device.entries.add("test")
         assertThrows(IllegalStateException::class.java) {
             device.files.uploadDeviceFile(target, 0, source = { _, _ -> error("empty") }) { _, _ -> }
         }
-        assertEquals(listOf(11,6), device.ops.filter { it != 1 && it != 4 })
+        assertEquals(listOf(20,22), device.ops.filter { it != 1 && it != 4 })
         device.files.uploadDeviceFile(prepare(), 0, source = { _, _ -> error("empty") }) { _, _ -> }
-        assertEquals(6, device.ops.last()) // Identical empty file, no second commit.
+        assertEquals(22, device.ops.last()) // Identical empty file, no second commit.
         device.entries.remove("test")
         device.files.uploadDeviceFile(prepare(), 0, source = { _, _ -> error("empty") }) { _, _ -> }
-        assertEquals(7, device.ops.last())
+        assertEquals(21, device.ops.last())
         val oversized = prepare()
         device.ops.clear()
         assertThrows(IllegalArgumentException::class.java) {
             device.files.uploadDeviceFile(oversized, 1L shl 32, source = { _, _ -> error("large") }) { _, _ -> }
         }
-        assertEquals(listOf(6), device.ops)
+        assertEquals(listOf(22), device.ops)
     }
 
     @Test fun slowDirectoryRecheckKeepsOnlyTheActiveUploadAlive() {

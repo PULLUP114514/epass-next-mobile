@@ -3,6 +3,7 @@ package cc.iccmc.epassnext.wireless
 import cc.iccmc.epassnext.manager.repository.DeviceNameIndex
 import cc.iccmc.epassnext.manager.repository.deviceNameError
 import java.security.MessageDigest
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -30,6 +31,8 @@ internal fun folderNameError(parent: String, name: String): String? =
 internal fun uploadPathError(path: String): String? {
     if (path.endsWith('/')) return "请输入完整的目标文件名"
     devicePathError(path)?.let { return it }
+    if (path.substringAfterLast('/').matches(Regex("[.]epass-upload-[0-9a-f]{1,16}")))
+        return "该名称用于上传暂存，请换一个名称"
     if (!WirelessFiles.fitsAtomicPath(path))
         return "上传路径过长，目标路径和临时路径合计不能超过 ${WirelessFiles.MAX_PATH_BYTES} 字节"
     return null
@@ -94,15 +97,24 @@ private const val TARGET_CHANGED = "上传目标已变化，请刷新后重新�
 
 internal fun WirelessFiles.beginDeviceUpload(path: String): DeviceUpload {
     uploadPathError(path)?.let { throw IllegalArgumentException(it) }
-    // On removable media pin the mount before checking the name. Continue with
-    // this same handle after caching the source and switching to Wi-Fi.
-    val reserved = if (path.startsWith("/sd/")) beginUpload(path) else null
+    // Bind the inode (or absence) and mount in the first device request.
+    // A slower directory scan or transport change must not retarget this upload.
+    val reserved = try {
+        beginUpload(path, guarded = true)
+    } catch (e: WirelessFiles.FileError) {
+        if (e.errno != 38L && e.errno != 22L) throw e
+        throw IllegalStateException("设备不支持安全上传，请更新 BMC 和文件服务", e)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw IllegalStateException("无法绑定上传目标，请检查连接和 BMC、文件服务版本。${e.message.orEmpty()}", e)
+    }
     try {
-        val original = if (reserved == null) checkDeviceTarget(path)
-            else checkDeviceTarget(path, onPage = keepUploadAlive(reserved.temporary, TimeSource.Monotonic))
-        return DeviceUpload(reserved ?: beginUpload(path), original)
+        val original = checkDeviceTarget(path, onPage = keepUploadAlive(reserved.temporary, TimeSource.Monotonic))
+        check(original == reserved.original) { TARGET_CHANGED }
+        return DeviceUpload(reserved, original)
     } catch (failure: Exception) {
-        runCatching { reserved?.discard() }
+        runCatching { reserved.discard() }
         throw failure
     }
 }
@@ -180,6 +192,11 @@ internal fun WirelessFiles.uploadDeviceFile(
         writeAtomicFrom(handle, size, source, beforeRename = {
             verifier.recheckUploadTarget(target)
         }, progress = progress)
+    } catch (e: WirelessFiles.FileError) {
+        if (e.errno == 116L || e.errno == 17L) throw IllegalStateException(TARGET_CHANGED, e)
+        if (e.errno == 117L) throw IllegalStateException(
+            "目标再次发生冲突，原文件已保留在挂载点 .epass-upload/save-${handle.temporary.substringAfterLast('-')}", e)
+        throw e
     } finally {
         runCatching { handle.discard() }
     }

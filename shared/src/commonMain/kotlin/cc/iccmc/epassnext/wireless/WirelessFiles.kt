@@ -66,7 +66,7 @@ class WirelessFiles(
         val next = reply.le(16, 8)
         val payload = reply.copyOfRange(32, reply.size)
         when (op) {
-            14, 15, 17, 19 -> check(next == 0L && amount == payload.size.toLong()) { "管理回复长度或偏移不符" }
+            14, 15, 17, 19, 20 -> check(next == 0L && amount == payload.size.toLong()) { "管理回复长度或偏移不符" }
             1, 2, 4, 9, 12, 13 -> check(amount == payload.size.toLong()) { "EFS1 回复长度不符" }
             3 -> check(payload.isEmpty() && amount == count.toLong() && next == offset + count) { "设备未确认完整写入" }
             else -> check(payload.isEmpty() && amount == 0L) { "EFS1 回复含有意外数据" }
@@ -203,8 +203,9 @@ class WirelessFiles(
         val regular get() = mode and 0xf000 == 0x8000
     }
 
-    fun stat(path: String): Stat {
-        val stat = call(1, path).data
+    fun stat(path: String): Stat = decodeStat(call(1, path).data)
+
+    private fun decodeStat(stat: ByteArray): Stat {
         check(stat.size == 20) { "文件状态长度错误" }
         return Stat(stat.le(0, 8), stat.le(16, 4).toInt(), stat.le(8, 8))
     }
@@ -296,7 +297,10 @@ class WirelessFiles(
 
     /** The server pins the parent directory and mount for this exclusive upload.
      *  Its owner may switch transports to the same peer, but must never recreate it. */
-    class Upload internal constructor(val path: String, val temporary: String, private val rollback: () -> Unit) {
+    class Upload internal constructor(
+        val path: String, val temporary: String, internal val guarded: Boolean, val original: Stat?,
+        private val rollback: () -> Unit,
+    ) {
         internal var pending = true
         fun discard() {
             if (!pending) return
@@ -305,13 +309,18 @@ class WirelessFiles(
         }
     }
 
-    fun beginUpload(path: String): Upload {
+    fun beginUpload(path: String, guarded: Boolean = false): Upload {
         require(path.substringAfterLast('/').let { it.isNotEmpty() && it != "." && it != ".." }) { "请选择目标文件" }
         require(fitsAtomicPath(path)) { "设备文件路径太长" }
         val temporary = path.substringBeforeLast('/') + TEMP_PREFIX + Random.nextLong().toULong().toString(16)
         // A failed exclusive create does not give us ownership of this path.
-        call(11, temporary, send = uploadControl?.create ?: exchange)
-        return Upload(path, temporary) { call(6, temporary, send = uploadControl?.discard ?: exchange) }
+        val destination = if (guarded) path.encodeToByteArray() else byteArrayOf()
+        val reply = call(if (guarded) 20 else 11, temporary, count = destination.size,
+            data = destination, send = uploadControl?.create ?: exchange)
+        val original = reply.data.takeIf { it.isNotEmpty() }?.let { decodeStat(it) }
+        return Upload(path, temporary, guarded, original) {
+            call(if (guarded) 22 else 6, temporary, send = uploadControl?.discard ?: exchange)
+        }
     }
 
     fun writeAtomicFrom(upload: Upload, size: Long, source: (Long, Int) -> ByteArray,
@@ -330,7 +339,7 @@ class WirelessFiles(
             // the temporary name is unsafe to remove without a definite rejection.
             upload.pending = false
             try {
-                rename(temporary, upload.path)
+                if (upload.guarded) call(21, temporary) else rename(temporary, upload.path)
             } catch (e: FileError) {
                 upload.pending = e.errno != 2L
                 throw e // Matched EFS rejection, not a lost reply.

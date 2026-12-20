@@ -74,11 +74,16 @@ class WifiBoardTest {
         val replacement = "NEW".encodeToByteArray()
         val payload = "PUT".encodeToByteArray()
         var replaceAfterReadback = true
+        var replaceBeforeCommit = false
         var renames = 0
         var writes = 0
         // Forward every frame to epnfiles. Only the timing of the competing
         // write and the loss of the successful rename reply are simulated.
         val client = WirelessFiles { frame ->
+            if (frame[6].toInt() == 21 && replaceBeforeCommit) {
+                replaceBeforeCommit = false
+                http.files.writeAtomic(path, original)
+            }
             val reply = http.request("POST", "/v1/files", frame)
             when (frame[6].toInt()) {
                 2 -> if (replaceAfterReadback) {
@@ -86,7 +91,7 @@ class WifiBoardTest {
                     http.files.writeAtomic(path, replacement)
                 }
                 3 -> writes++
-                7 -> {
+                21 -> if ((12..15).all { reply[it].toInt() == 0 }) {
                     renames++
                     check(http.files.readFile(path, payload.size).contentEquals(payload))
                     throw SocketTimeoutException("Simulated lost rename reply")
@@ -115,10 +120,15 @@ class WifiBoardTest {
             check(conflict is IllegalStateException && conflict.message?.contains("目标已变化") == true) { "$conflict" }
             check(!replaceAfterReadback && writes == 1 && renames == 0)
             check(http.files.readFile(path, replacement.size).contentEquals(replacement))
+            replaceBeforeCommit = true
+            val late = runCatching { upload() }.exceptionOrNull()
+            check(late is IllegalStateException && late.message?.contains("目标已变化") == true) { "$late" }
+            check(!replaceBeforeCommit && writes == 2 && renames == 0)
+            check(http.files.readFile(path, original.size).contentEquals(original))
             upload()
-            check(writes == 2 && renames == 1)
+            check(writes == 3 && renames == 1)
             upload()
-            check(writes == 2 && renames == 1)
+            check(writes == 3 && renames == 1)
             check(http.files.readFile(path, payload.size).contentEquals(payload))
             Log.i("WifiBoard", "upload conflict preserved, lost reply verified, retry skipped")
         } finally {

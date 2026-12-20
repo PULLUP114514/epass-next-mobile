@@ -15,6 +15,8 @@ class DeviceUploadTest {
         var target: ByteArray? = "OLD".encodeToByteArray()
         var modified = 100L
         var staged: ByteArray? = null
+        var original: ByteArray? = null
+        var unsupported = false
         var online = true
         var afterReadback: () -> Unit = {}
         var beforeRename: () -> Unit = {}
@@ -49,10 +51,18 @@ class DeviceUploadTest {
                     }
                     reply.putLong(16, 1)
                 }
-                11 -> {
+                20 -> {
                     check(staged == null && name.startsWith("/.epass-upload-"))
-                    temporary = name
-                    staged = byteArrayOf()
+                    check(frame.decodeToString(end) == path)
+                    if (unsupported) reply.putInt(12, 38) else {
+                        temporary = name
+                        original = target?.copyOf()
+                        staged = byteArrayOf()
+                        original?.let {
+                            body = ByteBuffer.allocate(20).order(LITTLE_ENDIAN).putLong(it.size.toLong())
+                                .putLong(modified).putInt(0x8000).array()
+                        }
+                    }
                 }
                 3 -> {
                     check(name == temporary && offset == staged!!.size)
@@ -65,19 +75,21 @@ class DeviceUploadTest {
                     reply.putLong(16, (offset + count).toLong())
                     if (name == temporary && offset + count == bytes.size) afterReadback()
                 }
-                6 -> {
+                22 -> {
                     check(name == temporary)
                     discards++
                     if (staged == null) reply.putInt(12, 2) else staged = null
                 }
-                7 -> {
-                    check(name == temporary && frame.decodeToString(end) == path)
+                21 -> {
+                    check(name == temporary && frame.size == end)
                     renameCalls++
                     beforeRename()
-                    target = checkNotNull(staged)
-                    staged = null
-                    commits++
-                    afterRename()
+                    if (!original.contentEquals(target)) reply.putInt(12, 116) else {
+                        target = checkNotNull(staged)
+                        staged = null
+                        commits++
+                        afterRename()
+                    }
                 }
                 else -> error("unexpected op $op")
             }
@@ -110,6 +122,35 @@ class DeviceUploadTest {
             assertEquals(when (change) { "replace" -> "NEW"; "touch" -> "OLD"; else -> null },
                 device.target?.decodeToString())
         }
+    }
+
+    @Test fun rejectsLateChangesWithoutFallingBackToRename() {
+        for (change in listOf("replace", "create", "remove", "rewrite")) {
+            val device = Device()
+            if (change == "create") device.target = null
+            device.beforeRename = {
+                when (change) {
+                    "remove" -> device.target = null
+                    "rewrite" -> "NEW".encodeToByteArray().copyInto(device.target!!)
+                    else -> device.target = "NEW".encodeToByteArray()
+                }
+            }
+            val failure = assertThrows(IllegalStateException::class.java) { device.upload() }
+            assertTrue(failure.message!!.contains("目标已变化"))
+            assertEquals(0, device.commits)
+            assertEquals(1, device.discards)
+            assertNull(device.staged)
+            assertEquals(if (change == "remove") null else "NEW", device.target?.decodeToString())
+        }
+    }
+
+    @Test fun unsupportedPeerCannotTriggerLegacyRenameOrDiscard() {
+        val device = Device().also { it.unsupported = true }
+        val failure = assertThrows(IllegalStateException::class.java) { device.upload() }
+        assertTrue(failure.message!!.contains("更新 BMC 和文件服务"))
+        assertEquals(0, device.renameCalls)
+        assertEquals(0, device.discards)
+        assertEquals("OLD", device.target!!.decodeToString())
     }
 
     @Test fun requestDidNotArriveReleasesOnlyTheStagedFile() {
