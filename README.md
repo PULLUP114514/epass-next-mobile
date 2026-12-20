@@ -76,7 +76,9 @@ python3 tools/android_manifest.py "$SIGNED_APK" "$OUTPUT" --changelog "$CHANGELO
 
 设备支持指定管理热点信道且手机主 Wi-Fi 在 2.4 GHz 信道 1～11 时，手机会请求同信道热点。排查双连接卡顿可用 `adb shell cmd wifi status` 核对两条连接的频率，使用 `adb logcat -s ePassCast:D` 查看硬编码目标码率的变化和结束回执。
 
-已配对的开发机可通过 `./gradlew :androidApp:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=cc.iccmc.epassnext.wireless.WifiBoardTest -Pandroid.testInstrumentationRunnerArguments.epassAddress="$BMC_MAC"` 验证真实热点下的普通文件原子替换和批量读写。测试使用设备 `/tmp` 下的随机路径，结果见 `adb logcat -s WifiBoard:I`。未指定地址时跳过此测试。
+已配对的开发机可通过 `./gradlew :androidApp:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=cc.iccmc.epassnext.wireless.WifiBoardTest -Pandroid.testInstrumentationRunnerArguments.epassAddress="$BMC_MAC"` 验证真实热点下的普通文件原子替换和批量读写。未指定地址时跳过此测试。
+
+测试还会通过蓝牙核对目标，再通过 Wi-Fi 上传。在暂存文件回读后替换同名目标，检查上传是否停止并保留新内容。另一次上传会在设备改名成功后模拟回执丢失，检查管理器能否确认结果，并在重试时跳过重复写入。测试只使用设备 `/tmp` 下的随机路径，结果见 `adb logcat -s WifiBoard:I`。
 
 需要从设备控制手机时，在投屏启动弹窗中勾选「投屏时使用蓝牙键鼠」。发出第一帧后，管理器自动切换到键鼠地址。首次使用需确认 Android 系统蓝牙配对，取消配对仍可继续共享画面。滑动触摸条滚动，轻触左键，长按右键，短按机身键打开菜单输入字符或移动鼠标。共享单个应用时，键鼠仍操作手机当前前台窗口。
 
