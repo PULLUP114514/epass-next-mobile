@@ -50,10 +50,36 @@ private class DeviceHttpException(val status: Int) :
         else -> "设备 HTTP $status"
     })
 
-private fun interruptedResponse(error: IOException) = generateSequence<Throwable>(error) { it.cause }.any {
+internal fun interruptedResponse(error: IOException) = generateSequence<Throwable>(error) { it.cause }.any {
     val message = it.message.orEmpty()
     it is EOFException || it is SocketException && listOf("reset", "broken pipe", "aborted").any { term -> message.contains(term, true) } ||
         it is IOException && message.contains("unexpected end of stream", true)
+}
+
+// 刚接入热点时 TCP 可能尚未稳定。只重试能力查询，不重新执行后续管理操作。
+internal suspend fun probeCapabilities(
+    systemDefault: Boolean,
+    checkPeer: () -> Unit,
+    read: suspend () -> JSONObject,
+): JSONObject {
+    repeat(4) { attempt ->
+        currentCoroutineContext().ensureActive()
+        checkPeer()
+        try {
+            return read()
+        } catch (e: IOException) {
+            val denied = !systemDefault && generateSequence<Throwable>(e) { it.cause }.any {
+                (it is ErrnoException && it.errno == OsConstants.EPERM) || it.message?.contains("EPERM") == true
+            }
+            if (!denied && !interruptedResponse(e)) throw e
+            if (attempt == 3) {
+                if (denied) throw IOException("Android 拒绝将管理连接绑定到设备 Wi-Fi。请检查 VPN 的局域网访问设置或网络管理策略（EPERM）。", e)
+                throw e
+            }
+            delay(250L shl attempt)
+        }
+    }
+    error("无法连接设备")
 }
 
 internal fun replayableRead(method: String, path: String, data: ByteArray?): Boolean {
@@ -198,27 +224,23 @@ class ManagementHttp internal constructor(origin: String, private val token: Str
         check(result.startsWith("OK ")) { "设备未确认校时请求" }
         result.removePrefix("OK ")
     }
-    fun capabilities(): JSONObject {
-        val response = request("GET", "/v1/capabilities")
+    private fun parseCapabilities(response: ByteArray): JSONObject {
         return try { JSONObject(response.decodeToString()) }
         catch (_: org.json.JSONException) { throw IOException("设备返回了无效的管理能力数据") }
     }
 
-    internal suspend fun confirmAccess(): JSONObject {
-        if (route.systemDefault) return withContext(Dispatchers.IO) { capabilities() }
-        repeat(4) { attempt ->
-            try { return withContext(Dispatchers.IO) { capabilities() } }
-            catch (e: IOException) {
-                val denied = generateSequence<Throwable>(e) { it.cause }.any {
-                    (it is ErrnoException && it.errno == OsConstants.EPERM) || it.message?.contains("EPERM") == true
+    fun capabilities(): JSONObject = parseCapabilities(request("GET", "/v1/capabilities"))
+
+    internal suspend fun confirmAccess(checkPeer: () -> Unit = {}): JSONObject =
+        probeCapabilities(route.systemDefault, checkPeer) {
+            withContext(Dispatchers.IO) {
+                // 避免与普通 GET 的即时重试叠加，每轮只发一次请求。
+                wire.withLock {
+                    parseCapabilities(requestOnce("GET", "/v1/capabilities", null, 8192))
                 }
-                if (!denied) throw e
-                if (attempt == 3) throw IOException("Android 拒绝将管理连接绑定到设备 Wi-Fi。请检查 VPN 的局域网访问设置或网络管理策略（EPERM）。", e)
-                delay(250L shl attempt)
             }
         }
-        error("无法连接设备")
-    }
+
     fun getLogo(): String = request("GET", "/v1/boot-logo").decodeToString()
     fun putLogo(gzip: ByteArray): String {
         require(gzip.size in 1..65536) { "开机图压缩后须在 64 KiB 内" }

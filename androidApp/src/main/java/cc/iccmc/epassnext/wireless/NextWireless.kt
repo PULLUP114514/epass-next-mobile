@@ -548,7 +548,10 @@ object NextWireless {
     private suspend fun attach(origin: String, token: String, route: WifiRoute, label: String, peer: NextBle): ManagementHttp {
         try {
             val http = ManagementHttp(origin, token, route)
-            val caps = http.confirmAccess()
+            val caps = http.confirmAccess {
+                check(ble === peer && identity != null) { "蓝牙设备已改变" }
+                check(http.available) { "连接过程中手机网络已改变" }
+            }
             check(caps.optInt("protocol") == 1) { "目标没有提供 Next 管理协议" }
             check(!route.lost.isCompleted) { "连接过程中手机网络已改变" }
             check(ble === peer && identity != null) { "蓝牙设备已改变" }

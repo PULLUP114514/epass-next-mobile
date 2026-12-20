@@ -1,16 +1,78 @@
 package cc.iccmc.epassnext.wireless
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 
 class HotspotRecoveryTest {
     private val denied = IOException("管理连接失败", SocketException("Binding socket to network 102 failed: EPERM"))
+
+    @Test fun capabilityProbeRecoversFromSuccessiveResetsOnTheSameRoute() = runBlocking {
+        var reads = 0
+        var checks = 0
+        val caps = probeCapabilities(false, { checks++ }) {
+            when (++reads) {
+                1 -> throw SocketException("Connection reset")
+                2 -> throw IOException("response interrupted", EOFException())
+                else -> JSONObject().put("protocol", 1)
+            }
+        }
+        assertEquals(1, caps.getInt("protocol"))
+        assertEquals(3, reads)
+        assertEquals(reads, checks)
+    }
+
+    @Test fun capabilityProbeStopsAtFourAndReturnsTheLastFailure() = runBlocking {
+        var reads = 0
+        val last = SocketException("Connection reset")
+        val error = runCatching {
+            probeCapabilities(true, {}) {
+                if (++reads < 4) throw EOFException()
+                throw last
+            }
+        }.exceptionOrNull()
+        assertSame(last, error)
+        assertEquals(4, reads)
+    }
+
+    @Test fun capabilityProbeDoesNotRetryUnrelatedErrorsOrSystemRouteDenial() = runBlocking {
+        for (failure in listOf(IOException("HTTP 403"), IOException("无效的管理能力数据"),
+                SocketTimeoutException("read timed out"), denied)) {
+            var reads = 0
+            val error = runCatching { probeCapabilities(true, {}) { reads++; throw failure } }.exceptionOrNull()
+            assertSame(failure, error)
+            assertEquals(1, reads)
+        }
+    }
+
+    @Test fun lostPeerAndCancellationStopTheCapabilityProbe() = runBlocking {
+        var reads = 0
+        val error = runCatching {
+            probeCapabilities(false, { check(reads == 0) }) { reads++; throw denied }
+        }.exceptionOrNull()
+        assertTrue(error is IllegalStateException)
+        assertEquals(1, reads)
+        val job = launch {
+            probeCapabilities(false, {}) {
+                reads++
+                cancel()
+                throw SocketException("Connection reset")
+            }
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals(2, reads)
+    }
 
     @Test fun retriesOnlyBoundHandshakeAfterPermissionDenial() = runBlocking {
         val calls = mutableListOf<String>()
