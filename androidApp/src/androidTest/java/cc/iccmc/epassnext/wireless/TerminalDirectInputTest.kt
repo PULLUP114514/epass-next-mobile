@@ -1,12 +1,13 @@
 package cc.iccmc.epassnext.wireless
 
-import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
-import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.performClick
+import kotlinx.coroutines.awaitCancellation
 import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Rule
@@ -15,25 +16,29 @@ import org.junit.Test
 class TerminalDirectInputTest {
     @get:Rule val ui = createComposeRule()
     private val sent = mutableListOf<String>()
-    private lateinit var view: View
+    private lateinit var connection: InputConnection
 
+    @OptIn(ExperimentalComposeUiApi::class)
     @Before fun focusTerminal() {
         ui.setContent {
-            view = LocalView.current
-            TerminalDirectInput(true, onComposing = {}, send = sent::add)
+            // A second, system IME can finish composition it did not start.
+            InterceptPlatformTextInput(interceptor = { request, _ ->
+                val editor = request.createInputConnection(EditorInfo())
+                connection = editor
+                try {
+                    awaitCancellation()
+                } finally {
+                    editor.closeConnection()
+                }
+            }) {
+                TerminalDirectInput(true, onComposing = {}, send = sent::add)
+            }
         }
         ui.onNode(hasSetTextAction()).performClick()
     }
 
     private fun edit(action: InputConnection.() -> Unit) {
-        ui.runOnIdle {
-            val connection = checkNotNull(view.onCreateInputConnection(EditorInfo()))
-            try {
-                connection.action()
-            } finally {
-                connection.closeConnection()
-            }
-        }
+        ui.runOnIdle { connection.action() }
         ui.waitForIdle()
     }
 
@@ -98,6 +103,16 @@ class TerminalDirectInputTest {
         assertEquals(listOf("a"), sent)
         edit { commitText("你", 1) }
         assertEquals(listOf("a", "你"), sent)
+    }
+
+    @Test fun explicitlyFinishingAfterIdleCommitsTheCandidateOnce() {
+        edit { commitText("a", 1) }
+        edit { setComposingText("ni", 1) }
+        ui.mainClock.advanceTimeBy(600)
+        assertEquals(listOf("a"), sent)
+        edit { finishComposingText() }
+        edit { finishComposingText() }
+        assertEquals(listOf("a", "ni"), sent)
     }
 
     @Test fun retypingInTheSameFrameIsNotFilteredOut() {
