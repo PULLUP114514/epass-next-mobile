@@ -21,6 +21,7 @@ class RemoteDispImgStoreTest {
         var controlCalls = 0
         var bulkCalls = 0
         var available = 32L * 1024 * 1024
+        var failRescan = false
         var failWrite = false
         var creates = 0
 
@@ -127,7 +128,7 @@ class RemoteDispImgStoreTest {
                 }
                 10 -> {
                     reloadCount++
-                    reply()
+                    reply(errno = if (failRescan) 5 else 0)
                 }
                 11 -> {
                     creates++
@@ -170,6 +171,31 @@ class RemoteDispImgStoreTest {
             override suspend fun <T> bulk(action: (WirelessFiles) -> T): T {
                 bulkCalls++
                 return action(service())
+            }
+        }
+    }
+
+    @Test fun postCommitFailuresNeverReplayUploadAndRefreshRetriesRescan() = runBlocking {
+        for (size in listOf(65536, 65537)) {
+            for (failedDir in listOf("dispimg-full-v1", "dispimg-thumbs-v1")) {
+                val root = temp.newFolder()
+                root.resolve(failedDir).writeText("blocked")
+                val board = FakeBoard()
+                val store = RemoteDispImgStore(root, board.transport())
+                board.failRescan = true
+                val bytes = ByteArray(size) { 3 }
+                val meta = store.upload("new.jpg", bytes, board.makeJpeg(135, 240))
+                assertTrue(meta.warning!!.contains("已上传"))
+                assertTrue(meta.warning.contains("重扫"))
+                assertTrue(meta.warning.contains("未缓存"))
+                assertEquals(meta.warning, fileErrorSummary("上传后处理", meta.warning))
+                assertArrayEquals(bytes, board.files["/dispimg/new.jpg"])
+                assertEquals(1, board.creates)
+                assertTrue(store.delete("new.jpg")!!.contains("已删除"))
+                assertFalse("/dispimg/new.jpg" in board.files)
+                board.failRescan = false
+                assertNull(store.rescan())
+                assertEquals(3, board.reloadCount)
             }
         }
     }

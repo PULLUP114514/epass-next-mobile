@@ -18,6 +18,7 @@ import cc.iccmc.epassnext.wireless.WirelessFiles
 data class FileFailure(val operation: String, val path: String, val reason: String)
 
 internal fun fileErrorSummary(operation: String, reason: String): String {
+    if (operation == "上传后处理" || operation == "删除后重扫") return reason
     val errno = Regex("""errno=(\d+)""").find(reason)?.groupValues?.get(1)
     return when (errno) {
         "1", "13" -> "没有操作权限"

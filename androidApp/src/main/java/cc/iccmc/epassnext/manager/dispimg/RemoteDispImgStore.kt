@@ -35,6 +35,7 @@ class RemoteDispImgStore internal constructor(
         val digest: String? = null,
         val thumbFile: File? = null,
         val unsupportedThumb: Boolean = false,
+        val warning: String? = null,
     )
 
     constructor(context: Context, peer: JSONObject, cacheRoot: File) : this(
@@ -125,56 +126,62 @@ class RemoteDispImgStore internal constructor(
             throw WirelessFiles.FileError(ERRNO_ENOSPC)
         }
         val digest = sha256Hex(bytes)
-        if (!needsFileWifi(bytes.size.toLong())) {
-            val uploadedOverBle = try {
-                transport.control { files ->
-                    files.writeAtomic(remotePath, bytes, onProgress)
-                    runCatching { files.refreshAssets() }
-                }
+        fun publish(files: WirelessFiles) {
+            files.writeAtomic(remotePath, bytes, onProgress)
+        }
+        val sent = if (!needsFileWifi(bytes.size.toLong())) {
+            try {
+                transport.control(::publish)
                 true
             } catch (e: WirelessFiles.FileError) {
                 if (e.errno != ERRNO_ENOENT) throw e
                 false
             }
-            if (!uploadedOverBle) {
-                uploadOverBulk(remotePath, bytes, onProgress)
+        } else false
+        if (!sent) {
+            transport.bulk { files ->
+                if (!runCatching { files.isDirectory("/dispimg") }.getOrDefault(false)) {
+                    runCatching { files.mkdir("/dispimg") }
+                }
+                publish(files)
             }
-        } else {
-            uploadOverBulk(remotePath, bytes, onProgress)
         }
-
+        // Publication has succeeded. Never retry it for a rescan or cache failure.
+        val warnings = mutableListOf<String>()
+        rescan()?.let(warnings::add)
         val ext = name.substringAfterLast('.', "jpg").lowercase()
         if (bytes.size <= MAX_CACHED_FULL_FILE) {
-            writeAtomically(fullDir, "$digest.$ext", bytes, FULL_CACHE_LIMIT)
-        }
-        val thumbFile = if (localThumbJpeg != null && isValidJpegThumbnail(localThumbJpeg, MAX_THUMB_SIDE)) {
-            writeAtomically(thumbDir, "$digest.jpg", localThumbJpeg, THUMB_CACHE_LIMIT)
-        } else {
-            cachedThumb(digest)
-        }
-        return CardMeta(sizeBytes = bytes.size.toLong(), digest = digest, thumbFile = thumbFile)
-    }
-
-    private suspend fun uploadOverBulk(
-        remotePath: String,
-        bytes: ByteArray,
-        onProgress: (Long, Long) -> Unit,
-    ) {
-        transport.bulk { files ->
-            if (!runCatching { files.isDirectory("/dispimg") }.getOrDefault(false)) {
-                runCatching { files.mkdir("/dispimg") }
+            try {
+                writeAtomically(fullDir, "$digest.$ext", bytes, FULL_CACHE_LIMIT)
+            } catch (_: Exception) {
+                warnings.add("手机原图未缓存")
             }
-            files.writeAtomic(remotePath, bytes, onProgress)
-            runCatching { files.refreshAssets() }
         }
+        val thumbFile = try {
+            if (localThumbJpeg != null && isValidJpegThumbnail(localThumbJpeg, MAX_THUMB_SIDE)) {
+                writeAtomically(thumbDir, "$digest.jpg", localThumbJpeg, THUMB_CACHE_LIMIT)
+            } else cachedThumb(digest)
+        } catch (_: Exception) {
+            warnings.add("手机缩略图未缓存")
+            null
+        }
+        val warning = warnings.takeIf { it.isNotEmpty() }?.joinToString("，", "已上传，", "。无需重新上传")
+        return CardMeta(bytes.size.toLong(), digest, thumbFile, warning = warning)
     }
 
-    suspend fun delete(name: String) {
+    suspend fun rescan(): String? = try {
+        transport.control { it.refreshAssets() }
+        null
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        "设备重扫未确认，请刷新重试"
+    }
+
+    suspend fun delete(name: String): String? {
         require(isValidDispImgName(name)) { "无效的扩列图文件名" }
-        transport.control { files ->
-            files.remove("/dispimg/$name")
-            runCatching { files.refreshAssets() }
-        }
+        transport.control { it.remove("/dispimg/$name") }
+        return rescan()?.let { "已删除，$it" }
     }
 
     suspend fun fetchFullFile(
