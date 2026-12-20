@@ -13,6 +13,7 @@ class PackageInstallTest {
     private companion object {
         const val BOOT = "af926371-be0f-40be-9c61-d10d0b71d952\n"
         const val JOB = "11111111111111111111111111111111"
+        const val SD = "/sd/.epass/packages/.jobs/$JOB"
         const val DIR = "/overlay/persist/packages/jobs/$JOB"
     }
 
@@ -24,6 +25,10 @@ class PackageInstallTest {
         var prepared: JSONObject? = null
         var readPrepared: (JSONObject) -> String = { it.toString() }
         var selected: Long? = null
+        var stageOverride: String? = null
+        var uploadError: Exception? = null
+        var submitError = 0
+        var failDiscard = false
 
         override suspend fun packageCommand(json: String): String {
             val req = JSONObject(json)
@@ -36,10 +41,13 @@ class PackageInstallTest {
                 selected = req.packageMount("mount")
                 // install.c records the live mount, even when the caller sent another one.
                 prepared = req.put("mount", mounted).put("boot", boot)
-                return JSONObject().put("stage", "$DIR/image.eppk").toString()
+                val stage = if (selected != null) SD else DIR
+                return JSONObject().put("stage", stageOverride ?: "$stage/image.eppk").toString()
             }
             assertEquals(if (selected == null) "nand" else "sd", req.getString("storage"))
             assertEquals(selected, req.packageMount("mount"))
+            if (action == "discard" && failDiscard) throw IOException("offline")
+            if (action == "install" && submitError != 0) return JSONObject().put("error", submitError).toString()
             return "{}"
         }
 
@@ -62,8 +70,11 @@ class PackageInstallTest {
 
         override suspend fun uploadStagedFile(file: File, path: String, storage: String, progress: (Long, Long) -> Unit) {
             actions += "upload"
-            assertEquals("$DIR/image.eppk", path)
-            assertEquals("nand", storage)
+            val stage = if (selected != null) SD else DIR
+            assertEquals("$stage/image.eppk", path)
+            assertEquals(if (selected != null) "sd" else "nand", storage)
+            assertEquals(file.length(), requireNotNull(prepared).getLong("bytes"))
+            uploadError?.let { throw it }
         }
 
         override suspend fun uploadBytes(bytes: ByteArray, remotePath: String, onProgress: (Long, Long) -> Unit,
@@ -94,7 +105,7 @@ class PackageInstallTest {
             val failure = runCatching { dev.submit(state) }.exceptionOrNull()
             assertTrue(failure?.message.orEmpty().contains("SD 卡"))
             assertEquals(41L, dev.selected)
-            assertEquals(listOf("prepare", "verify"), dev.actions)
+            assertEquals(listOf("prepare", "verify", "discard"), dev.actions)
         }
     }
 
@@ -113,11 +124,11 @@ class PackageInstallTest {
         for (record in records) {
             val dev = Device().apply { readPrepared = record }
             assertTrue(runCatching { dev.submit(install) }.isFailure)
-            assertEquals(listOf("prepare", "verify"), dev.actions)
+            assertEquals(listOf("prepare", "verify", "discard"), dev.actions)
         }
     }
 
-    @Test fun sameCardUsesFullMountIdAndStagesOnNand() = runBlocking {
+    @Test fun sameCardUsesFullMountIdAndStagesOnSd() = runBlocking {
         val dev = Device().apply { mounted = 2147483680L }
         val catalog = Packages(dev, false).catalog()
         val card = requireNotNull(catalog.card)
@@ -129,6 +140,27 @@ class PackageInstallTest {
         val removal = Device()
         removal.submit(remove)
         assertEquals(listOf("prepare", "verify", "submit", "remove"), removal.actions)
+    }
+
+    @Test fun oldFirmwareAndOtherJobsCannotRedirectUploads() = runBlocking {
+        for (path in listOf("$DIR/image.eppk", "$SD/other", "$SD/../image.eppk", "$SD-extra/image.eppk")) {
+            val dev = Device().apply { stageOverride = path }
+            val failure = runCatching { dev.submit(install) }.exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().contains("更新设备固件"))
+            assertEquals(listOf("prepare", "verify", "discard"), dev.actions)
+        }
+    }
+
+    @Test fun interruptedTransferDiscardsOnlyBeforeSubmission() = runBlocking {
+        for (cause in listOf(IOException("offline"), kotlinx.coroutines.CancellationException("cancel"))) {
+            val dev = Device().apply { uploadError = cause; failDiscard = true }
+            assertSame(cause, runCatching { dev.submit(install) }.exceptionOrNull())
+            assertEquals(listOf("prepare", "verify", "upload", "discard"), dev.actions)
+        }
+        val dev = Device().apply { submitError = 28 }
+        val failure = runCatching { dev.submit(install) }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().contains("SD 卡空间不足"))
+        assertEquals(listOf("prepare", "verify", "upload", "submit", "install"), dev.actions)
     }
 
     @Test fun noCardOrMissingSelectionNeverCommits() = runBlocking {

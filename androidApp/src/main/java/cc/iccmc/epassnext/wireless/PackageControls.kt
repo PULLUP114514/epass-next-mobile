@@ -76,7 +76,8 @@ internal class Packages(private val device: LibraryDevice, private val system: B
                 16 -> "应用正在运行，请退出后重试"
                 19 -> "存储卡已移除，请重新选择"
                 116 -> "设备版本或存储卡已改变，请刷新后重试"
-                28 -> "存储空间不足"
+                28 -> if ((reply.optJSONObject("request") ?: req).optString("storage") == "sd")
+                    "SD 卡空间不足，请为安装包和解包文件留出空间。" else "系统盘空间不足"
                 74 -> "文件校验失败，请重新选择安装包"
                 93 -> "软件包与设备的平台、架构或系统接口不兼容"
                 95 -> when {
@@ -119,32 +120,47 @@ internal class Packages(private val device: LibraryDevice, private val system: B
         val card = if (state.storage == "sd") {
             requireNotNull(state.card) { "无法确认 SD 卡，请刷新后重新选择。" }
         } else null
-        if (card != null) req.put("mount", card.mount)
-        val stage = send(req.put("action", "prepare")).getString("stage")
-        val dir = "/overlay/persist/packages/jobs/$job"
-        check(stage == "$dir/image.eppk")
-        if (card != null) {
-            // prepare overwrites mount with the actual card and returns only
-            // stage. Check the exact record install/remove will consume.
-            val prepared = try {
-                JSONObject(device.downloadFileBytes("$dir/request.json").decodeToString())
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { error("无法核对安装任务的 SD 卡，请刷新后重新选择。") }
-            check(prepared.optString("job") == job && prepared.optString("action") == "prepare" &&
-                prepared.optString("scope") == req.getString("scope") && prepared.optString("storage") == "sd" &&
-                prepared.packageMount("mount") == card.mount && prepared.optString("boot") == card.boot) {
-                "设备已重启或 SD 卡已改变，请刷新后重新选择。"
+        if (card != null) req.put("mount", card.mount).put("boot", card.boot)
+        val prep = JSONObject(req.toString()).put("action", "prepare")
+        if (state.removal == null) prep.put("bytes", requireNotNull(state.file).length())
+        val preparedJob = send(prep)
+        try {
+            val dir = "/overlay/persist/packages/jobs/$job"
+            if (card != null) {
+                // Verify the persisted identity the worker will consume, even
+                // with firmware that ignores a mount supplied to prepare.
+                val prepared = try {
+                    JSONObject(device.downloadFileBytes("$dir/request.json").decodeToString())
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { error("无法核对安装任务的 SD 卡，请刷新后重新选择。") }
+                check(prepared.optString("job") == job && prepared.optString("action") == "prepare" &&
+                    prepared.optString("scope") == req.getString("scope") && prepared.optString("storage") == "sd" &&
+                    prepared.packageMount("mount") == card.mount && prepared.optString("boot") == card.boot) {
+                    "设备已重启或 SD 卡已改变，请刷新后重新选择。"
+                }
             }
-        }
-        if (state.removal != null) {
-            req.put("action", "remove").put("id", state.removal.getString("id"))
-        } else {
-            val info = requireNotNull(state.info)
-            device.uploadStagedFile(requireNotNull(state.file), stage, "nand", progress)
-            req.put("action", "install").put("targetPackage", info.pkg).put("targetVersion", info.version)
-            if (target?.downgrade == true) {
-                req.put("allowDowngrade", true).put("fromVersion", target.current)
+            if (state.removal != null) {
+                req.put("action", "remove").put("id", state.removal.getString("id"))
+            } else {
+                val info = requireNotNull(state.info)
+                val root = if (card == null) dir else "/sd/.epass/packages/.jobs/$job"
+                val stage = "$root/image.eppk"
+                check(preparedJob.optString("stage") == stage) {
+                    "设备返回的安装暂存位置不正确，请更新设备固件后重试。"
+                }
+                device.uploadStagedFile(requireNotNull(state.file), stage, state.storage, progress)
+                req.put("action", "install").put("targetPackage", info.pkg).put("targetVersion", info.version)
+                if (target?.downgrade == true) {
+                    req.put("allowDowngrade", true).put("fromVersion", target.current)
+                }
             }
+            currentCoroutineContext().ensureActive()
+        } catch (e: Exception) {
+            // Never discard after submission: a lost reply can hide a live worker.
+            withContext(NonCancellable) {
+                runCatching { withTimeout(3_000) { send(req.put("action", "discard")) } }
+            }
+            throw e
         }
         onSubmit()
         send(req)

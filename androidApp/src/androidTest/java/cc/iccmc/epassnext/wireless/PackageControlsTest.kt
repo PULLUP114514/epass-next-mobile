@@ -78,8 +78,10 @@ class PackageControlsTest {
                         prepared = q.put("mount", preparedMount).put("boot", boot)
                     } else assertEquals("nand", q.getString("storage"))
                     assertEquals("app", q.getString("scope"))
-                    reply.put("stage", "/overlay/persist/packages/jobs/$j/image.eppk")
+                    val root = if (preparedMount == null) "/overlay/persist/packages/jobs" else "/sd/.epass/packages/.jobs"
+                    reply.put("stage", "$root/$j/image.eppk")
                 }
+                "discard" -> Unit
                 "install" -> {
                     installs++
                     if (q.optBoolean("allowDowngrade")) {
@@ -124,8 +126,9 @@ class PackageControlsTest {
         }
         override suspend fun uploadStagedFile(file: File, path: String, storage: String, progress: (Long,Long)->Unit) {
             uploads++
-            assertEquals("nand", storage)
+            assertEquals(if (preparedMount == null) "nand" else "sd", storage)
             assertTrue(path.endsWith("/image.eppk"))
+            assertEquals(storage == "sd", path.startsWith("/sd/.epass/packages/.jobs/"))
             assertArrayEquals(packageBytes, file.readBytes())
             progress(file.length(), file.length())
         }
