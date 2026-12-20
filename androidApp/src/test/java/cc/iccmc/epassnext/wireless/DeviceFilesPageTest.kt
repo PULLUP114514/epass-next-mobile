@@ -7,9 +7,10 @@ class DeviceFilesPageTest {
     @Test fun newFolderStaysUnderTheCurrentDirectory() {
         assertEquals("/资料", deviceChildPath("/", "资料"))
         assertEquals("/sd/音乐/现场 1", deviceChildPath("/sd/音乐", "现场 1"))
-        for (name in listOf("资料", "现场 1", ".config", "a..b", "音".repeat(100)))
+        for (name in listOf("资料", "现场 1", ".config", "a..b", "音".repeat(85)))
             assertNull(name, folderNameError("/sd", name))
-        for (name in listOf("", "  ", ".", "..", "/root", "../test", "a/b", "a\\b", "a\u0000b", "a\nb", "x".repeat(256)))
+        for (name in listOf("", "  ", ".", "..", "/root", "../test", "a/b", "a\\b", "a\u0000b", "a\nb",
+                "x".repeat(256), "音".repeat(86)))
             assertNotNull(name, folderNameError("/sd", name))
     }
 

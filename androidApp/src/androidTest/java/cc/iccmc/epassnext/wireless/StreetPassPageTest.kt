@@ -25,7 +25,7 @@ class StreetPassPageTest {
                 ConnectedStreetPass(pass) {
                     reads++
                     if (reads > 1) finish.await()
-                    emptyList()
+                    EncounterInbox()
                 }
             }
         }
@@ -39,6 +39,33 @@ class StreetPassPageTest {
             finish.complete(Unit)
         }
         refresh.assertIsEnabled()
+    }
+
+    @Test fun refreshDistinguishesEmptyBrokenMixedAndRecoveredInboxes() {
+        val pass = StreetPass {
+            """{"mode":"auto","configured":false,"enabled":false,"confirmed":false,"peer_id":"","rf":"off","unread":0}"""
+        }
+        val good = """{"peer_id":"0102030405060708","name":"可读名片"}"""
+        val bad = """{"peer_id":"bad","name":"无效名片"}"""
+        val tail = good.dropLast(2)
+        val samples = listOf("", "$bad\n$tail", "$bad\n$good\n$tail", good).iterator()
+        ui.setContent {
+            MaterialTheme { ConnectedStreetPass(pass) { parseEncounters(samples.next().encodeToByteArray()) } }
+        }
+        val refresh = ui.onNodeWithContentDescription("刷新")
+        val empty = ui.onNodeWithText("暂无名片", substring = true)
+        val list = ui.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText("暂无名片", substring = true))
+        empty.assertIsDisplayed()
+        refresh.performClick()
+        list.performScrollToNode(hasText("名册中全部 2 条记录无法解析", substring = true))
+        empty.assertDoesNotExist()
+        refresh.performClick()
+        list.performScrollToNode(hasText("另有 2 条记录无法解析。末行可能尚未写完", substring = true))
+        list.performScrollToNode(hasText("可读名片"))
+        refresh.performClick()
+        list.performScrollToNode(hasText("擦身名册 · 1"))
+        ui.onNodeWithText("无法解析", substring = true).assertDoesNotExist()
     }
 
     @Test fun firstActivationCanBeCancelledAndOnlyNeedsConfirmationOnce() {
@@ -57,7 +84,7 @@ class StreetPassPageTest {
                 """{"mode":"auto","configured":true,"enabled":$enabled,"confirmed":${changes.isNotEmpty()},"peer_id":"${card.id}","rf":"off","unread":0}"""
             }
         }
-        ui.setContent { MaterialTheme { ConnectedStreetPass(pass) { emptyList() } } }
+        ui.setContent { MaterialTheme { ConnectedStreetPass(pass) { EncounterInbox() } } }
         val master = ui.onNodeWithText("擦身总开关")
         master.assertIsOff().performClick()
         ui.onNodeWithText("请文明用语", substring = true).assertExists()
@@ -94,7 +121,7 @@ class StreetPassPageTest {
                 else -> error(command)
             }
         }
-        ui.setContent { MaterialTheme { ConnectedStreetPass(pass) { emptyList() } } }
+        ui.setContent { MaterialTheme { ConnectedStreetPass(pass) { EncounterInbox() } } }
         ui.onNodeWithText("制作名片").performClick()
         ui.onAllNodes(hasSetTextAction())[0].performTextReplacement("我的草稿")
         ui.onNodeWithText("写入名片").performClick()
@@ -132,7 +159,7 @@ class StreetPassPageTest {
                 else -> error(command)
             }
         }
-        ui.setContent { MaterialTheme { ConnectedStreetPass(pass) { emptyList() } } }
+        ui.setContent { MaterialTheme { ConnectedStreetPass(pass) { EncounterInbox() } } }
         ui.onNodeWithText("编辑名片").performClick()
         ui.onNodeWithText("像素画编辑器").performScrollTo().performClick()
         ui.onNodeWithContentDescription("32 × 32 像素画布").performTouchInput { click(center / 32f) }
@@ -150,7 +177,8 @@ class StreetPassPageTest {
     }
 
     @Test fun editsCardSeparatelyFromModeAndShowsInbox() {
-        val library = BadgeLibrary(null, null) {}
+        var encoded: String? = null
+        val library = BadgeLibrary({ encoded }) { encoded = it }
         val card = PassCard(newPassId(), "本机昵称", "测试签名", byteArrayOf(2, 0))
         var mode = "auto"
         val pass = StreetPass { command ->
@@ -169,7 +197,7 @@ class StreetPassPageTest {
         ui.setContent {
             MaterialTheme {
                 ConnectedStreetPass(pass, library) {
-                    listOf(Encounter(card.copy(id = newPassId(), name = "擦身好友"), 1, 2, -67))
+                    EncounterInbox(listOf(Encounter(card.copy(id = newPassId(), name = "擦身好友"), 1, 2, -67)))
                 }
             }
         }
@@ -202,8 +230,30 @@ class StreetPassPageTest {
         }
     }
 
+    @Test fun staleRenameDialogReportsConflictWithoutChangingTheOtherWindow() {
+        var encoded: String? = null
+        val library = BadgeLibrary({ encoded }) { encoded = it }
+        library.add("初始图", presetBadge(3))
+        val other = BadgeLibrary({ encoded }) { encoded = it }
+        ui.setContent { MaterialTheme { BadgePicker(library, onDismiss = {}) } }
+        ui.onNodeWithText("管理").performClick()
+        ui.onNodeWithText("初始图").performClick()
+        ui.onNodeWithText("重命名").performClick()
+        ui.onNode(hasSetTextAction()).performTextReplacement("旧窗口")
+        ui.runOnIdle { assertEquals(true, other.rename(other.badges.single(), "其他窗口")) }
+        ui.onNodeWithText("保存").performClick()
+        ui.onNodeWithText("徽章库已更新").assertIsDisplayed()
+        ui.onNodeWithText("知道了").performClick()
+        ui.onNodeWithText("其他窗口").assertIsDisplayed()
+        ui.runOnIdle {
+            other.refresh()
+            assertEquals("其他窗口", other.badges.single().name)
+        }
+    }
+
     @Test fun newBadgeCanBeNamedReorderedRenamedAndDeleted() {
-        val library = BadgeLibrary(null, null) {}
+        var encoded: String? = null
+        val library = BadgeLibrary({ encoded }) { encoded = it }
         library.add("初始图", presetBadge(3))
         ui.setContent { MaterialTheme { BadgePicker(library, onDismiss = {}) } }
         ui.onNodeWithText("新建").performClick()

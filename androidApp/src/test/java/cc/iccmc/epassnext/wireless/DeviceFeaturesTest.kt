@@ -93,6 +93,42 @@ class DeviceFeaturesTest {
     @Test fun encountersKeepOnlyTheNewestValidEntryForEachId() {
         val row = """{"peer_id":"0102030405060708","ts":10,"name":"博士","icon_kind":0,"preset_id":3,"count":1}"""
         val data = listOf(row, "broken", row.replace("博士", "新昵称").replace(":10,", ":12,")).joinToString("\n")
-        assertEquals("新昵称", parseEncounters(data.encodeToByteArray()).single().card.name)
+        val result = parseEncounters(data.encodeToByteArray())
+        assertEquals("新昵称", result.entries.single().card.name)
+        assertEquals(1, result.failedLines)
+        assertFalse(result.incompleteTail)
+        assertFalse(result.limited)
+    }
+
+    @Test fun encountersDistinguishEmptyBadAndPartiallyWrittenInboxes() {
+        val good = """{"peer_id":"0102030405060708","name":"博士"}"""
+        val bad = """{"peer_id":"bad","name":"无效"}"""
+        val tail = good.dropLast(2)
+        assertEquals(EncounterInbox(), parseEncounters(byteArrayOf()))
+        assertEquals(EncounterInbox(), parseEncounters(" \r\n\t".encodeToByteArray()))
+        assertEquals(EncounterInbox(failedLines = 2, incompleteTail = true),
+            parseEncounters("$bad\n$tail".encodeToByteArray()))
+        val mixed = parseEncounters("$bad\r\n$good\n$tail".encodeToByteArray())
+        assertEquals("博士", mixed.entries.single().card.name)
+        assertEquals(2, mixed.failedLines)
+        assertTrue(mixed.incompleteTail)
+        val recovered = parseEncounters("$good trailing\n$good".encodeToByteArray())
+        assertEquals(1, recovered.entries.size)
+        assertEquals(1, recovered.failedLines)
+        assertFalse(recovered.incompleteTail)
+    }
+
+    @Test fun encountersCountInvalidUtf8AndLimitOnlyDistinctValidCards() {
+        val rows = (1..65).map {
+            """{"peer_id":"${it.toString(16).padStart(16, '0')}","name":"$it","ts":$it}"""
+        }
+        val broken = rows.first().encodeToByteArray().also { it[it.lastIndex - 3] = 0xff.toByte() }
+        val all = parseEncounters(broken + ("\n" + rows.joinToString("\n")).encodeToByteArray())
+        assertEquals(1, all.failedLines)
+        assertTrue(all.limited)
+        assertEquals((65 downTo 2).map { it.toString() }, all.entries.map { it.card.name })
+        val duplicate = parseEncounters((rows.drop(1) + rows.last()).joinToString("\n").encodeToByteArray())
+        assertFalse(duplicate.limited)
+        assertEquals(0, duplicate.failedLines)
     }
 }

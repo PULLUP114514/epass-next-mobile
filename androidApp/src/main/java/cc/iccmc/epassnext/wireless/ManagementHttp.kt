@@ -321,9 +321,35 @@ internal class AndroidOtaLink(private val wifi: ManagementHttp?, private val ble
     private suspend fun http(method: String, path: String, body: ByteArray? = null) =
         withContext(Dispatchers.IO) { requireNotNull(wifi).request(method, path, body) }
 
+    private suspend fun control(value: String): String {
+        if (wifi == null) return requireNotNull(ble).command(value)
+        val response = http("POST", "/v1/control", value.encodeToByteArray()).decodeToString()
+        check(response.startsWith("OK ")) { "设备未确认 OTA 控制命令" }
+        return response.removePrefix("OK ").trim()
+    }
+
     override suspend fun command(value: String) {
-        if (wifi == null) requireNotNull(ble).command(value)
-        else check(http("POST", "/v1/control", value.encodeToByteArray()).decodeToString().startsWith("OK ")) { "设备未确认 OTA 控制命令" }
+        control(value)
+    }
+
+    override suspend fun startBmc() = "combine=1" in control("ota-bmc").split(' ')
+
+    override suspend fun bmcStaged(): Boolean {
+        val (staged, committed) = if (wifi != null) {
+            val info = JSONObject(http("GET", "/v1/bmc/firmware").decodeToString())
+            (info.opt("staged") as? Boolean) to (info.opt("committed") as? Boolean)
+        } else {
+            val fields = requireNotNull(ble).command("ota-status").split(' ')
+            fun flag(name: String) = when (fields.singleOrNull { it.startsWith("$name=") }) {
+                "$name=0" -> false
+                "$name=1" -> true
+                else -> null
+            }
+            flag("bmc_staged") to flag("bmc_committed")
+        }
+        check(staged != null && committed != null) { "设备未返回有效的 BMC 暂存状态" }
+        check(!committed) { "BMC 已提交，请先重启并核对版本" }
+        return staged
     }
 
     private suspend fun state() = OtaAck.parse(if (wifi != null) http("GET", "/v1/status") else requireNotNull(ble).otaStatus())

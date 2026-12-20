@@ -1,6 +1,7 @@
 package cc.iccmc.epassnext.manager.dispimg
 
 import cc.iccmc.epassnext.wireless.WirelessFiles
+import cc.iccmc.epassnext.manager.ui.fileErrorSummary
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -19,6 +20,9 @@ class RemoteDispImgStoreTest {
         var thumbReads = 0
         var controlCalls = 0
         var bulkCalls = 0
+        var available = 32L * 1024 * 1024
+        var failWrite = false
+        var creates = 0
 
         fun makeJpeg(width: Int, height: Int, fillByte: Byte = 0x42): ByteArray {
             val sof0 = byteArrayOf(
@@ -83,6 +87,7 @@ class RemoteDispImgStoreTest {
                     reply(next = offset + slice.size, amount = slice.size, payload = slice)
                 }
                 3 -> {
+                    if (failWrite) return@WirelessFiles reply(errno = 28)
                     val existing = files[path] ?: ByteArray(0)
                     val end = offset.toInt() + extra.size
                     val updated = if (end > existing.size) existing.copyOf(end) else existing
@@ -125,6 +130,7 @@ class RemoteDispImgStoreTest {
                     reply()
                 }
                 11 -> {
+                    creates++
                     if (path in files) reply(errno = 17)
                     else {
                         val parent = path.substringBeforeLast('/').ifEmpty { "/" }
@@ -147,6 +153,10 @@ class RemoteDispImgStoreTest {
                         reply(amount = bytes.size, payload = bytes)
                     }
                 }
+                14 -> {
+                    val data = """{"nand":{"availableBytes":$available,"blockBytes":4096},"sd":null}""".encodeToByteArray()
+                    reply(amount = data.size, payload = data)
+                }
                 else -> error("unexpected op $op")
             }
         }
@@ -161,6 +171,51 @@ class RemoteDispImgStoreTest {
                 bulkCalls++
                 return action(service())
             }
+        }
+    }
+
+    @Test fun checkNandBeforeCreateOrHotspotAndKeepBleBoundary() = runBlocking {
+        for (size in 65535..65537) {
+            val board = FakeBoard()
+            val cacheDir = temp.newFolder()
+            val store = RemoteDispImgStore(cacheDir, board.transport())
+            val payload = ByteArray(size)
+            val needed = ((size + 4095) / 4096) * 4096
+            val reserve = 5L * 1024 * 1024
+            for (available in listOf(0L, needed.toLong(), reserve + needed - 4096)) {
+                board.available = available
+                val e = runCatching { store.upload("new.jpg", payload) }.exceptionOrNull()
+                assertEquals(28L, (e as WirelessFiles.FileError).errno)
+                assertTrue(fileErrorSummary("上传扩列图", e.message!!).contains("5 MiB"))
+            }
+            assertEquals(0, board.creates)
+            assertEquals(0, board.bulkCalls)
+            assertEquals(0, board.reloadCount)
+            assertTrue(cacheDir.list()!!.isEmpty())
+            board.available = reserve + needed
+            store.upload("new.jpg", payload)
+            assertEquals(if (size > 65536) 1 else 0, board.bulkCalls)
+            assertEquals(1, board.creates)
+            assertArrayEquals(payload, board.files["/dispimg/new.jpg"])
+        }
+    }
+
+    @Test fun deviceCanRejectAfterPreflightWithoutOverwritingOrRetrying() = runBlocking {
+        for (size in listOf(65536, 65537)) {
+            val board = FakeBoard()
+            val old = byteArrayOf(1, 2, 3)
+            board.files["/dispimg/old.jpg"] = old
+            val cacheDir = temp.newFolder()
+            val store = RemoteDispImgStore(cacheDir, board.transport())
+            board.failWrite = true
+            val e = runCatching { store.upload("old.jpg", ByteArray(size)) }.exceptionOrNull()
+            assertEquals(28L, (e as WirelessFiles.FileError).errno)
+            assertEquals(1, board.creates)
+            assertEquals(if (size > 65536) 1 else 0, board.bulkCalls)
+            assertEquals(setOf("/dispimg/old.jpg"), board.files.keys)
+            assertArrayEquals(old, board.files["/dispimg/old.jpg"])
+            assertEquals(0, board.reloadCount)
+            assertTrue(cacheDir.list()!!.isEmpty())
         }
     }
 

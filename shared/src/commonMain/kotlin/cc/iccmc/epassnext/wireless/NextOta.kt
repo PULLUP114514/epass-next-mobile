@@ -11,7 +11,7 @@ enum class OtaTarget(val wire: Int, val limit: Int, val title: String) {
     fun validate(bytes: ByteArray) {
         require(bytes.size in 1..limit) { "$title 的镜像大小超限或为空" }
         when (this) {
-            BOOT -> require(bytes.size >= 40 && bytes.le(0, 4) == 0xedfe0dd0L) { "$title 需要完整 FIT 镜像" }
+            BOOT -> validateBootFit(bytes)
             ROOTFS -> require(bytes.size % (128 shl 10) == 0 && bytes.le(0, 4) == 0x23494255L) { "根文件系统需要按 128 KiB 对齐的 UBI 镜像" }
             BMC -> require(bytes.size >= 288 && bytes[0].toInt() and 255 == 0xe9) { "请选择 ESP 应用镜像" }
             OPENSBI -> {
@@ -31,6 +31,15 @@ class OtaImage(val target: OtaTarget, val data: ByteArray, val sha256: ByteArray
 
 data class OtaProgress(val target: OtaTarget, val received: Int, val durable: Int, val total: Int)
 
+/** A phase starts before its first command, independently of acknowledged byte counts. */
+sealed class OtaStage(val message: String, val interrupted: String) {
+    class Image(val target: OtaTarget) : OtaStage("正在更新${target.title}",
+        "更新在「${target.title}」阶段中断，部分固件可能已写入，请检查设备状态。")
+    data object Verify : OtaStage("正在核对本轮固件…", "提交前核对失败，未发送最终提交命令。")
+    data object Commit : OtaStage("正在提交固件…", "最终提交结果待确认，请先检查设备状态，勿直接重复更新。")
+    data object Committed : OtaStage("固件已提交", "固件已提交，请重新连接检查版本。")
+}
+
 data class OtaAck(val session: Long, val sequence: Int, val received: Int, val durable: Int, val state: Int, val stage: Int) {
     companion object {
         fun parse(data: ByteArray): OtaAck {
@@ -47,6 +56,13 @@ data class OtaAck(val session: Long, val sequence: Int, val received: Int, val d
 
 interface OtaLink {
     suspend fun command(value: String)
+    /** Older BMCs did not advertise explicit composition in the ota-bmc reply. */
+    suspend fun startBmc(): Boolean {
+        command("ota-bmc")
+        return false
+    }
+    /** Must fail if the device already committed a BMC or cannot confirm its staging state. */
+    suspend fun bmcStaged(): Boolean
     suspend fun waitStage(stage: Int)
     suspend fun batchSize(target: OtaTarget): Int
     suspend fun send(frames: List<ByteArray>): OtaAck
@@ -89,6 +105,12 @@ private val crcTable = IntArray(256) { raw ->
     x
 }
 
+internal fun ByteArray.otaCrc32(start: Int, length: Int): Int {
+    var crc = -1
+    for (i in start until start + length) crc = (crc ushr 8) xor crcTable[(crc xor this[i].toInt()) and 255]
+    return crc.inv()
+}
+
 private fun otaFrame(op: Int, session: Long, seq: Int, position: Int, data: ByteArray, start: Int, length: Int): ByteArray {
     val frame = ByteArray(2052)
     frame.setLE(0, 4, 0x31555042)
@@ -98,20 +120,22 @@ private fun otaFrame(op: Int, session: Long, seq: Int, position: Int, data: Byte
     frame.setLE(16, 4, position.toLong())
     frame.setLE(20, 4, length.toLong())
     data.copyInto(frame, 32, start, start + length)
-    var crc = -1
-    for (i in 0 until 2048) crc = (crc ushr 8) xor crcTable[(crc xor frame[i].toInt()) and 255]
-    frame.setLE(2048, 4, crc.inv().toLong())
+    frame.setLE(2048, 4, frame.otaCrc32(0, 2048).toLong())
     return frame
 }
 
 suspend fun installImage(link: OtaLink, image: OtaImage, progress: (OtaProgress) -> Unit) =
     installImages(link, listOf(image), progress)
 
-suspend fun installImages(link: OtaLink, images: List<OtaImage>, progress: (OtaProgress) -> Unit) {
+suspend fun installImages(link: OtaLink, images: List<OtaImage>, progress: (OtaProgress) -> Unit) =
+    installImages(link, images, {}, progress)
+
+suspend fun installImages(link: OtaLink, images: List<OtaImage>, stage: (OtaStage) -> Unit,
+                          progress: (OtaProgress) -> Unit) {
     val targets = images.map { it.target }
     require(targets.isNotEmpty() && targets.distinct() == targets)
     val nand = images.filter { it.target != OtaTarget.BMC }.sortedBy { if (it.target == OtaTarget.OPENSBI) 0 else it.target.wire }
-    suspend fun transfer(item: OtaImage) {
+    suspend fun transfer(item: OtaImage): Long {
         val session = Random.nextLong(1, 0x100000000L)
         val data = item.data
         var seq = 1
@@ -139,16 +163,37 @@ suspend fun installImages(link: OtaLink, images: List<OtaImage>, progress: (OtaP
             accepted(link.send(frames))
         }
         accepted(link.send(listOf(otaFrame(12, session, ++seq, offset, byteArrayOf(), 0, 0))), end = true)
+        return session
     }
-    images.find { it.target == OtaTarget.BMC }?.let {
-        link.command("ota-bmc")
+    var nandCommand = "ota"
+    val bmc = images.find { it.target == OtaTarget.BMC }
+    if (bmc != null) {
+        stage(OtaStage.Image(bmc.target))
+        val combine = link.startBmc()
         link.waitStage(3)
-        transfer(it)
+        val session = transfer(bmc)
+        if (combine && nand.isNotEmpty()) {
+            val mask = nand.sumOf { 1 shl (it.target.wire - 1) }
+            val digest = bmc.sha256.joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+            nandCommand = "ota-combine ${session.toString(16).padStart(8, '0')} $mask $digest"
+        }
     }
-    if (nand.isNotEmpty()) {
-        link.command("ota")
-        link.waitStage(2)
-        for (image in nand) transfer(image)
+    for ((index, image) in nand.withIndex()) {
+        stage(OtaStage.Image(image.target))
+        if (index == 0) {
+            // Explicitly discard a foreign stage even on older devices that would silently include it.
+            if (bmc == null && link.bmcStaged()) {
+                link.command("ota-abort")
+                check(!link.bmcStaged()) { "上次暂存的 BMC 未清除，已停止更新" }
+            }
+            link.command(nandCommand)
+            link.waitStage(2)
+        }
+        transfer(image)
     }
+    stage(OtaStage.Verify)
+    check(link.bmcStaged() == (bmc != null)) { "设备暂存的 BMC 与本轮更新目标不符" }
+    stage(OtaStage.Commit)
     link.command("ota-finish")
+    stage(OtaStage.Committed)
 }

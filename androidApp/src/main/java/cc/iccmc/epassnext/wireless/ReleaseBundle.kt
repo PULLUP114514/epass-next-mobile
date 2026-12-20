@@ -27,6 +27,7 @@ internal class ReleaseBundle(private val source: File, catalog: JSONObject) {
     val system: String
     val rootfs: String
     private val artifacts: JSONObject
+    private val requiredTargets: Set<String>
 
     private fun ZipFile.read(name: String, limit: Long = 1024 * 1024L): ByteArray {
         val entry = getEntry(name) ?: error("发布包缺少 $name")
@@ -63,6 +64,16 @@ internal class ReleaseBundle(private val source: File, catalog: JSONObject) {
             release to JSONObject(packages.decodeToString())
         }
         artifacts = manifest.optJSONObject("artifacts") ?: JSONObject()
+        // A repository can repeat the same omission as the ZIP. The full-system
+        // minimum is independent of both manifests; rescue validates one image separately.
+        requiredTargets = buildSet {
+            add("boot")
+            add("rootfs")
+            if (manifest.has("default_ota_targets")) {
+                val defaults = manifest.getJSONArray("default_ota_targets")
+                for (i in 0 until defaults.length()) add(defaults.getString(i))
+            }
+        }
         val support = PackageCompatibility.firmware(index)
         check(support.platforms.single() == manifest.opt("platform")) { "固件和组件清单的平台不一致" }
         support.mismatch(catalog.packageDevice())?.let {
@@ -104,6 +115,8 @@ internal class ReleaseBundle(private val source: File, catalog: JSONObject) {
         }.toList()
         val targets = OtaTarget.entries.filter { it.name.lowercase() in names }
         require(targets.isNotEmpty() && targets.size == names.size) { "发布包的 OTA 目标无效" }
+        val missing = requiredTargets - names.toSet()
+        require(missing.isEmpty()) { "系统更新包缺少 ${missing.joinToString("、")}，请使用完整的系统 ZIP。单独写入请使用「单镜像救援」。" }
         if (remote != null) {
             require(remote.rootfs == rootfs && remote.targets == names.toSet()) { "固件与软件源清单不一致" }
         }

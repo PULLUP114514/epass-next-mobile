@@ -41,6 +41,34 @@ class BleReadFrameTest {
         assertArrayEquals(reply, result)
     }
 
+    @Test fun guardedUploadsBindOnlyWithinTheirDirectory() {
+        val temporary = "/sd/.epass-upload-abc"
+        val destination = "/sd/照片.jpg"
+        fun send(op: Int, path: String, dest: String) = runBlocking {
+            val bytes = path.encodeToByteArray()
+            val extra = dest.encodeToByteArray()
+            val req = buffer(ByteArray(32 + bytes.size + extra.size)).apply {
+                putInt(0x31534645).putShort(1).putShort(op.toShort()).putInt(23)
+                putInt(24, extra.size).putInt(28, bytes.size)
+                position(32); put(bytes); put(extra)
+            }.array()
+            val reply = req.copyOf(32).also { buffer(it).putInt(28, 0).putInt(24, 0) }
+            val result = exchangeBleFile(req, 247, {}, {}, {
+                buffer(ByteArray(9 + reply.size)).putInt(23).putShort(reply.size.toShort()).putShort(0)
+                    .put(1).put(reply).array()
+            })
+            assertArrayEquals(reply, result)
+        }
+        send(20, temporary, destination)
+        for (bad in listOf("", "/root/a", "/sd/sub/a", "/sd/.."))
+            assertThrows(IllegalArgumentException::class.java) { send(20, temporary, bad) }
+        for (op in listOf(21, 22)) {
+            send(op, temporary, "")
+            assertThrows(IllegalArgumentException::class.java) { send(op, destination, "") }
+            assertThrows(IllegalArgumentException::class.java) { send(op, temporary, destination) }
+        }
+    }
+
     @Test fun rejectsMalformedWritesBeforeGatt() {
         val req = buffer(ByteArray(34)).apply { putInt(0x31534645).putShort(1).putShort(3).putInt(5) }.array()
         assertThrows(IllegalArgumentException::class.java) {

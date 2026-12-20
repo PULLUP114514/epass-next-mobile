@@ -21,6 +21,7 @@ internal data class CatalogItem(
 
 internal object OnlineCatalog {
     private const val BASE = "https://epmanifest.iccmc.cc/operators/next/"
+    const val MANIFEST = BASE + "manifest.json"
     private const val FILES = "https://epassfile.slstudio.top/assets_next/"
     private val hashPattern = Regex("[0-9a-f]{64}")
     private val profile = listOf("operator_name", "operator_code", "staff_text", "aux_text", "english_name",
@@ -72,7 +73,7 @@ internal object OnlineCatalog {
     }
 
     suspend fun load() = withContext(Dispatchers.IO) {
-        read(BASE + "manifest.json") { parse(it.reader().readText()) }
+        read(MANIFEST) { parse(it.reader().readText()) }
     }
 
     fun <T> poster(item: CatalogItem, decode: (InputStream) -> T) = read(item.poster, decode)

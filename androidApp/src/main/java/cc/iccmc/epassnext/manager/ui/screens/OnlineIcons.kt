@@ -22,6 +22,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import cc.iccmc.epassnext.manager.material.CatalogIcon
 import cc.iccmc.epassnext.manager.material.IconCatalog
+import cc.iccmc.epassnext.manager.ui.FileFailure
+import cc.iccmc.epassnext.manager.ui.FileOperationError
+import cc.iccmc.epassnext.manager.viewmodel.materialFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -40,16 +43,16 @@ internal fun OnlineIconButton(enabled: Boolean, onPick: (Uri) -> Unit) {
     var category by remember { mutableStateOf("") }
     var attempt by remember { mutableIntStateOf(0) }
     var icons by remember { mutableStateOf<List<CatalogIcon>?>(null) }
-    var error by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<FileFailure?>(null) }
     var saving by remember { mutableStateOf(false) }
-    var saveError by remember { mutableStateOf(false) }
+    var imageError by remember { mutableStateOf<FileFailure?>(null) }
     LaunchedEffect(attempt) {
-        error = false
+        error = null
         try {
             icons = IconCatalog.load()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             ensureActive()
-            error = true
+            error = materialFailure("加载在线图标", "opinfo-icons/manifest.json", e)
         }
     }
     Dialog(onDismissRequest = { open = false }) {
@@ -60,8 +63,12 @@ internal fun OnlineIconButton(enabled: Boolean, onPick: (Uri) -> Unit) {
                     TextButton(onClick = { open = false }) { Text("关闭") }
                 }
                 val entries = icons
+                val failure = error
                 when {
-                    error -> TextButton(onClick = { attempt++ }) { Text("图标库加载失败，点击重试") }
+                    failure != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        FileOperationError(failure.operation, failure.path, failure.reason, Modifier.weight(1f))
+                        TextButton(onClick = { attempt++ }) { Text("重试") }
+                    }
                     entries == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                     else -> {
                         OutlinedTextField(
@@ -79,7 +86,7 @@ internal fun OnlineIconButton(enabled: Boolean, onPick: (Uri) -> Unit) {
                             entries.filter { it.matches(category, terms) }
                         }
                         if (results.isEmpty()) Text("没有匹配的图标")
-                        if (saveError) Text("保存失败，请重新选择", color = MaterialTheme.colorScheme.error)
+                        imageError?.let { FileOperationError(it.operation, it.path, it.reason) }
                         if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
                         LazyVerticalGrid(
                             GridCells.Adaptive(84.dp), Modifier.heightIn(max = 360.dp),
@@ -87,10 +94,10 @@ internal fun OnlineIconButton(enabled: Boolean, onPick: (Uri) -> Unit) {
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(results, key = { it.file }) { icon ->
-                                IconTile(icon) { bitmap ->
+                                IconTile(icon, onRetry = { imageError = it }) { bitmap ->
                                     if (saving) return@IconTile
                                     saving = true
-                                    saveError = false
+                                    imageError = null
                                     scope.launch {
                                         val uri = try {
                                             withContext(Dispatchers.IO) {
@@ -99,10 +106,10 @@ internal fun OnlineIconButton(enabled: Boolean, onPick: (Uri) -> Unit) {
                                                 file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
                                                 Uri.fromFile(file)
                                             }
-                                        } catch (_: Exception) {
+                                        } catch (e: Exception) {
                                             ensureActive()
                                             saving = false
-                                            saveError = true
+                                            imageError = materialFailure("保存在线图标", icon.file, e)
                                             return@launch
                                         }
                                         open = false
@@ -119,17 +126,19 @@ internal fun OnlineIconButton(enabled: Boolean, onPick: (Uri) -> Unit) {
 }
 
 @Composable
-private fun IconTile(icon: CatalogIcon, onPick: (Bitmap) -> Unit) {
+private fun IconTile(icon: CatalogIcon, onRetry: (FileFailure?) -> Unit, onPick: (Bitmap) -> Unit) {
     var bitmap by remember(icon) { mutableStateOf<Bitmap?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf(false) }
     LaunchedEffect(icon, attempt) {
         error = false
+        if (attempt > 0) onRetry(null)
         try {
             bitmap = IconCatalog.image(icon)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             ensureActive()
             error = true
+            if (attempt > 0) onRetry(materialFailure("加载在线图标", icon.file, e))
         }
     }
     val loaded = bitmap

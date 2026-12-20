@@ -11,6 +11,7 @@ import cc.iccmc.epassnext.manager.material.BatchPhase
 import cc.iccmc.epassnext.manager.material.MaterialBatch
 import cc.iccmc.epassnext.manager.model.MaterialInfo
 import cc.iccmc.epassnext.manager.model.MaterialStorage
+import cc.iccmc.epassnext.manager.ui.FileOperationError
 
 @Composable
 internal fun MaterialSelection(batch: MaterialBatch, materials: List<MaterialInfo>, send: () -> Unit) {
@@ -63,11 +64,14 @@ internal fun MaterialSelection(batch: MaterialBatch, materials: List<MaterialInf
                 else -> {}
             }
             if (batch.message.isNotBlank()) Text(batch.message, style = MaterialTheme.typography.bodySmall)
+            batch.failure?.let { FileOperationError(it.operation, it.path, it.reason) }
         }
     }
     batch.shortage?.let {
-        AlertDialog(onDismissRequest = batch::dismissShortage, title = { Text("设备存储空间不足") },
-            text = { Text("${batch.storage.displayLabel}可用 ${size(it.available)}，所选素材预计需要 ${size(it.needed)}。请减少选择或更换目标盘。") },
+        val detail = "${batch.storage.displayLabel}可用 ${size(it.available)}，所选素材预计需要 ${size(it.needed)}。请减少选择或更换目标盘。"
+        AlertDialog(onDismissRequest = batch::dismissShortage,
+            title = { FileOperationError("检查素材存储容量", batch.targetPath, "设备存储空间不足。$detail") },
+            text = { Text(detail) },
             confirmButton = { TextButton(onClick = batch::dismissShortage) { Text("返回选择") } })
     }
 }

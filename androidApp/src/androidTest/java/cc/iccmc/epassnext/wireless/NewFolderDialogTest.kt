@@ -44,6 +44,23 @@ class NewFolderDialogTest {
         assertEquals(listOf("/sd/相册/冬天", "/sd/相册/冬天 2"), targets)
     }
 
+    @Test fun commonRuleExplainsTheExactChildAndKeepsInputForCorrection() {
+        show("/root") { fail("不应发起创建请求") }
+        ui.onNode(hasSetTextAction()).performTextInput("图片:01")
+        ui.onNodeWithText("创建").assertIsNotEnabled()
+        ui.onNodeWithText("名称包含不支持的字符").assertIsDisplayed()
+        ui.onNodeWithContentDescription("查看文件错误详情").performClick()
+        ui.onNodeWithText("文件操作失败").assertIsDisplayed()
+        ui.onNodeWithText("操作").assertIsDisplayed()
+        ui.onNodeWithText("/root/图片:01").assertIsDisplayed()
+        ui.onNodeWithText("文件规范").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("255 个 UTF-8 字节", substring = true).performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("知道了").performClick()
+        ui.onNode(hasSetTextAction()).assertTextContains("图片:01").performTextReplacement("图片01")
+        ui.onNodeWithContentDescription("查看文件错误详情").assertDoesNotExist()
+        ui.onNodeWithText("创建").assertIsEnabled()
+    }
+
     @Test fun creationWaitsForDeviceAcknowledgement() {
         val done = CompletableDeferred<Unit>()
         val targets = mutableListOf<String>()

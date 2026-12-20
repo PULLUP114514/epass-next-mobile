@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cc.iccmc.epassnext.manager.material.CatalogItem
 import cc.iccmc.epassnext.manager.material.OnlineCatalog
+import cc.iccmc.epassnext.manager.ui.FileOperationError
 import cc.iccmc.epassnext.manager.ui.theme.LocalDataFont
 import cc.iccmc.epassnext.manager.ui.theme.LocalNextPalette
 import cc.iccmc.epassnext.manager.viewmodel.MaterialsViewModel
@@ -106,9 +107,9 @@ internal fun OnlineMaterialsTab(viewModel: MaterialsViewModel, modifier: Modifie
                 filters()
             }
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            failure?.let { message ->
+            failure?.let { error ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(message, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                    FileOperationError(error.operation, error.path, error.reason, Modifier.weight(1f))
                     TextButton(onClick = viewModel::refreshCatalog) { Text("重试") }
                 }
             }
@@ -178,7 +179,7 @@ internal fun OnlineMaterialsTab(viewModel: MaterialsViewModel, modifier: Modifie
             subtitle = item.badges.joinToString(" · ") + " · v${item.version}",
             description = item.fields.joinToString(" · ").ifBlank { item.description },
             video = Uri.parse(item.preview),
-            cover = { Cover(item) },
+            cover = { Cover(item, showError = true) },
             onDismiss = { detail = null }
         ) {
             val installed = item.uuid in saved
@@ -197,21 +198,29 @@ internal fun OnlineMaterialsTab(viewModel: MaterialsViewModel, modifier: Modifie
 }
 
 @Composable
-private fun Cover(item: CatalogItem) {
+private fun Cover(item: CatalogItem, showError: Boolean = false) {
     var retry by remember { mutableIntStateOf(0) }
-    var failed by remember(item.sha256) { mutableStateOf(false) }
+    var failure by remember(item.sha256) { mutableStateOf<String?>(null) }
     val bitmap by produceState(covers.get(item.sha256), item.sha256, retry) {
-        failed = false
-        value = covers.get(item.sha256) ?: withContext(imageDispatcher) {
-            try {
-                OnlineCatalog.poster(item) { BitmapFactory.decodeStream(it) }?.also { covers.put(item.sha256, it) }
-            } catch (_: java.io.IOException) { null }
-            catch (_: IllegalStateException) { null }
+        failure = null
+        value = try {
+            covers.get(item.sha256) ?: withContext(imageDispatcher) {
+                checkNotNull(OnlineCatalog.poster(item) { BitmapFactory.decodeStream(it) }) { "无法解码素材封面" }
+                    .also { covers.put(item.sha256, it) }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            failure = e.localizedMessage ?: e.javaClass.simpleName
+            null
         }
-        failed = value == null
     }
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
         bitmap?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
-        if (failed) IconButton(onClick = { retry++ }) { Icon(Icons.Default.Refresh, "重试封面") }
+        failure?.let { reason ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (showError || retry > 0) FileOperationError("加载素材封面", item.poster, reason)
+                IconButton(onClick = { retry++ }) { Icon(Icons.Default.Refresh, "重试封面") }
+            }
+        }
     }
 }

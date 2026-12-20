@@ -8,7 +8,7 @@ import java.io.File
 object MaterialZipShare {
     private const val SHARE_CACHE_DIR = "share"
 
-    fun createShareIntent(context: Context, uuid: String, zipBaseName: String): Intent {
+    fun createShareIntent(context: Context, uuid: String, zipBaseName: String, onEntry: (String) -> Unit = {}): Intent {
         val safeName = zipBaseName
             .trim()
             .ifBlank { uuid }
@@ -17,7 +17,7 @@ object MaterialZipShare {
 
         val shareDir = File(context.cacheDir, SHARE_CACHE_DIR).apply { mkdirs() }
         val zipFile = File(shareDir, zipFileName)
-        ZipExport.exportToFile(context, uuid, zipFile)
+        ZipExport.exportToFile(context, uuid, zipFile, onEntry)
 
         val uri = FileProvider.getUriForFile(
             context,

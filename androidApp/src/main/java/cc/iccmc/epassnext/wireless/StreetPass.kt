@@ -7,6 +7,7 @@ import java.util.Base64
 import java.util.zip.Deflater
 import java.util.zip.Inflater
 import org.json.JSONObject
+import org.json.JSONTokener
 
 private fun hex(data: ByteArray) = data.joinToString("") { "%02x".format(it) }
 private fun unhex(value: String, count: Int): ByteArray {
@@ -91,25 +92,52 @@ internal data class PassCard(val id: String, val name: String, val bio: String, 
 
 internal data class Encounter(val card: PassCard, val time: Long, val count: Int, val signal: Int)
 
-internal fun parseEncounters(data: ByteArray): List<Encounter> =
-    data.decodeToString().lineSequence().filter(String::isNotBlank).mapNotNull { line ->
-        runCatching {
-            val item = JSONObject(line)
-            val id = item.getString("peer_id")
-            unhex(id, 8)
-            val badge = if (item.optInt("icon_kind") == 1) {
-                val palette = item.getJSONArray("palette")
-                val output = ByteBuffer.allocate(264).order(ByteOrder.LITTLE_ENDIAN)
-                repeat(4) { output.putShort(palette.getInt(it).toShort()) }
-                output.put(unhex(item.getString("pixels"), 256)).array()
-            } else {
-                val id = item.optInt("preset_id")
-                byteArrayOf(id.toByte(), (id ushr 8).toByte())
-            }
-            val card = PassCard(id, item.getString("name"), item.optString("bio"), badge)
-            Encounter(card, item.optLong("ts"), item.optInt("count", 1), item.optInt("rssi"))
-        }.getOrNull()
-    }.sortedByDescending { it.time }.distinctBy { it.card.id }.take(64).toList()
+internal data class EncounterInbox(
+    val entries: List<Encounter> = emptyList(),
+    val failedLines: Int = 0,
+    val incompleteTail: Boolean = false,
+    val limited: Boolean = false,
+)
+
+private fun parseEncounter(line: String): Encounter {
+    val json = JSONTokener(line)
+    val item = json.nextValue() as JSONObject
+    require(json.nextClean() == '\u0000')
+    val id = item.getString("peer_id")
+    unhex(id, 8)
+    val badge = if (item.optInt("icon_kind") == 1) {
+        val palette = item.getJSONArray("palette")
+        val output = ByteBuffer.allocate(264).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(4) { output.putShort(palette.getInt(it).toShort()) }
+        output.put(unhex(item.getString("pixels"), 256)).array()
+    } else {
+        val id = item.optInt("preset_id")
+        byteArrayOf(id.toByte(), (id ushr 8).toByte())
+    }
+    val card = PassCard(id, item.getString("name"), item.optString("bio"), badge)
+    return Encounter(card, item.optLong("ts"), item.optInt("count", 1), item.optInt("rssi"))
+}
+
+internal fun parseEncounters(data: ByteArray): EncounterInbox {
+    val records = mutableListOf<Encounter>()
+    var failed = 0
+    var incompleteTail = false
+    var start = 0
+    // Decode each line separately so a broken UTF-8 sequence only invalidates its own record.
+    for (end in 0..data.size) {
+        if (end < data.size && data[end] != '\n'.code.toByte() && data[end] != '\r'.code.toByte()) continue
+        try {
+            val line = data.decodeToString(start, end, throwOnInvalidSequence = true)
+            if (line.isNotBlank()) records += parseEncounter(line)
+        } catch (_: Exception) {
+            failed++
+            incompleteTail = end == data.size && data.decodeToString(start).trimEnd().lastOrNull() != '}'
+        }
+        start = end + 1
+    }
+    val unique = records.sortedByDescending { it.time }.distinctBy { it.card.id }
+    return EncounterInbox(unique.take(64), failed, incompleteTail, unique.size > 64)
+}
 
 internal data class PassStatus(val mode: String, val configured: Boolean, val enabled: Boolean,
                                val confirmed: Boolean, val id: String, val radio: String, val unread: Int) {

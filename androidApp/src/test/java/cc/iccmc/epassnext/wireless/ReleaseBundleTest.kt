@@ -6,6 +6,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 import java.util.zip.ZipEntry
@@ -19,26 +20,38 @@ class ReleaseBundleTest {
         .joinToString("") { "%02x".format(it) }
 
     private fun writeZip(target: File, damaged: String? = null, manifestPlatform: String = "srgncity",
-                         componentAbi: Int = 1) {
+                         componentAbi: Int = 1, omitted: String? = null,
+                         defaults: List<String>? = null): RepoVersion {
         val packages = """{"schema":3,"platform":"srgncity","arch":"riscv64","abi":1,"platform_package":{},"items":[
             {"id":"drm_app","package":"epass-drm-app","name":"主界面","version":"2-r0",
              "compatibility":{"platforms":["srgncity"],"arch":["riscv64"],"abi":[$componentAbi]}}]}""".encodeToByteArray()
-        val bmc = ByteArray(512).apply { this[0] = 0xe9.toByte() }
-        val fit = ByteArray(512).apply { byteArrayOf(0xd0.toByte(),0x0d,0xfe.toByte(),0xed.toByte()).copyInto(this) }
-        val release = """{"board":"epass-next","platform":"$manifestPlatform","packages":{"abi":1,"rootfs_id":"123","sha256":"${sha(packages)}"},
-            "artifacts":{"esp/epass_bmc.bin":{"bytes":512,"sha256":"${sha(bmc)}","ota_target":"bmc"},
-            "boot.itb":{"bytes":512,"sha256":"${sha(fit)}","ota_target":"boot"}}}""".encodeToByteArray()
+        val images = mapOf(
+            "bmc" to ("esp/epass_bmc.bin" to ByteArray(512).apply { this[0] = 0xe9.toByte() }),
+            "boot" to ("boot.itb" to testBootFit()),
+            "rootfs" to ("rootfs.ubi" to "UBI#".encodeToByteArray().copyOf(131072)),
+        ).filterKeys { it != omitted }
+        val hashes = images.mapValues { sha(it.value.second) }
+        val artifacts = JSONObject()
+        for ((key, image) in images) {
+            artifacts.put(image.first, JSONObject().put("bytes", image.second.size)
+                .put("sha256", hashes.getValue(key)).put("ota_target", key))
+        }
+        val release = JSONObject("""{"board":"epass-next","platform":"$manifestPlatform",
+            "packages":{"abi":1,"rootfs_id":"123","sha256":"${sha(packages)}"}}""").put("artifacts", artifacts)
+        if (defaults != null) release.put("default_ota_targets", org.json.JSONArray(defaults))
         ZipOutputStream(FileOutputStream(target)).use { out ->
             fun entry(name: String, data: ByteArray) {
                 out.putNextEntry(ZipEntry(name))
                 out.write(if (name == damaged) ByteArray(data.size) else data)
                 out.closeEntry()
             }
-            entry("release-manifest.json",release)
+            entry("release-manifest.json",release.toString().encodeToByteArray())
             entry("packages/packages.json",packages)
-            entry("boot.itb",fit)
-            entry("esp/epass_bmc.bin",bmc)
+            for ((name, bytes) in images.values) entry(name, bytes)
         }
+        return RepoVersion("系统", "", "1", PackageCompatibility(setOf("srgncity"), "riscv64", emptySet()),
+            RepoArtifact(URI("https://example.org/fw.zip"), target.length(), target.readBytes().sha256()),
+            null, false, hashes.keys, "123", targetHashes = hashes)
     }
 
     @Test fun readOnlyVersionComparisonDoesNotNeedPackagePayloads() {
@@ -64,7 +77,7 @@ class ReleaseBundleTest {
             writeZip(zip)
             assertEquals("2-r0", release().components.single().version)
             val images = release().allFirmware()
-            assertEquals(setOf(OtaTarget.BMC, OtaTarget.BOOT), images.map { it.target }.toSet())
+            assertEquals(setOf(OtaTarget.BMC, OtaTarget.BOOT, OtaTarget.ROOTFS), images.map { it.target }.toSet())
             val otherModel = JSONObject(device.toString())
             otherModel.getJSONObject("firmware").put("model", "ArkEPassNext R0.6")
             assertEquals(OtaTarget.BOOT, ReleaseBundle(zip, otherModel).firmware(OtaTarget.BOOT).target)
@@ -77,12 +90,34 @@ class ReleaseBundleTest {
             assertTrue(runCatching { release() }.isFailure)
             writeZip(zip, componentAbi = 2)
             assertTrue(runCatching { release() }.isFailure)
-            for (name in listOf("esp/epass_bmc.bin","boot.itb")) {
+            for ((name, target) in mapOf("esp/epass_bmc.bin" to OtaTarget.BMC, "boot.itb" to OtaTarget.BOOT,
+                "rootfs.ubi" to OtaTarget.ROOTFS)) {
                 writeZip(zip, name)
                 assertTrue(runCatching { release().allFirmware() }.isFailure)
-                val target = if (name.endsWith(".bin")) OtaTarget.BMC else OtaTarget.BOOT
                 assertTrue(name,runCatching { release().firmware(target) }.isFailure)
             }
+        } finally { zip.delete() }
+    }
+
+    @Test fun localAndMatchingRemoteCannotOmitSystemOrDeclaredDefaultTargets() {
+        val zip = File.createTempFile("partial-release", ".zip")
+        try {
+            for (missing in listOf("rootfs", "boot", "bmc")) {
+                val defaults = listOf("boot", "rootfs", missing).distinct()
+                val remote = writeZip(zip, omitted = missing, defaults = defaults)
+                val bundle = ReleaseBundle(zip, device)
+                for (source in listOf(null, remote)) {
+                    val failure = assertThrows(IllegalArgumentException::class.java) { bundle.allFirmware(source) }
+                    assertTrue(failure.message.orEmpty().contains(missing))
+                }
+            }
+            writeZip(zip, omitted = "rootfs")
+            val partial = ReleaseBundle(zip, device)
+            assertThrows(IllegalArgumentException::class.java) { partial.allFirmware() }
+            assertEquals(OtaTarget.BOOT, partial.firmware(OtaTarget.BOOT).target)
+            val remote = writeZip(zip, omitted = "bmc", defaults = listOf("boot", "rootfs"))
+            assertEquals(listOf(OtaTarget.BOOT, OtaTarget.ROOTFS),
+                ReleaseBundle(zip, device).allFirmware(remote).map { it.target })
         } finally { zip.delete() }
     }
 

@@ -27,8 +27,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import cc.iccmc.epassnext.manager.model.MaterialResolution
+import cc.iccmc.epassnext.manager.ui.FileFailure
+import cc.iccmc.epassnext.manager.ui.FileOperationError
 import cc.iccmc.epassnext.manager.ui.components.DispImgCard
-import cc.iccmc.epassnext.manager.ui.components.FloatingError
+import cc.iccmc.epassnext.manager.ui.components.FloatingFileError
 import cc.iccmc.epassnext.manager.ui.components.ImageCropDialog
 import cc.iccmc.epassnext.manager.ui.components.TransferProgressIndicator
 import cc.iccmc.epassnext.manager.viewmodel.DispImgViewModel
@@ -48,11 +50,12 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
     val isRemoteAvailable by viewModel.isRemoteAvailable.collectAsState()
     val error by viewModel.error.collectAsState()
     val activeTransfer by viewModel.activeTransfer.collectAsState()
-    val previewFile by viewModel.previewFile.collectAsState()
+    val preview by viewModel.preview.collectAsState()
 
     var showBlePicker by rememberSaveable { mutableStateOf(false) }
     var cropUri by remember { mutableStateOf<Uri?>(null) }
     var pendingDelete by remember { mutableStateOf<String?>(null) }
+    var thumbnailRetry by remember { mutableIntStateOf(0) }
 
     val busy = isLoading || activeTransfer != null || NextWireless.busy
 
@@ -67,11 +70,17 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
     }
 
     fun pickImage() {
-        pickLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        try {
+            pickLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } catch (e: Exception) {
+            viewModel.onPickerError(e)
+        }
     }
 
     Scaffold(
-        snackbarHost = { FloatingError(error, viewModel::clearError) },
+        snackbarHost = {
+            error?.let { FloatingFileError(it.operation, it.path, it.reason, viewModel::clearError) }
+        },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
@@ -86,7 +95,10 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
                     }
                     IconButton(
                         enabled = isRemoteAvailable && !busy,
-                        onClick = { viewModel.refresh() },
+                        onClick = {
+                            viewModel.refresh()
+                            thumbnailRetry++
+                        },
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
@@ -126,7 +138,7 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text(
-                            text = "设备上暂无扩列图",
+                            text = if (error?.path == "/dispimg") "暂时无法显示扩列图，请刷新重试" else "设备上暂无扩列图",
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -145,14 +157,23 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     items(images, key = { it.name }) { info ->
-                        DispImgCard(
-                            info = info,
-                            meta = cardMeta[info.name],
-                            onLoadMeta = { viewModel.loadCardMeta(info.name) },
-                            onPreview = { viewModel.openPreview(info.name) },
-                            onDelete = { pendingDelete = info.name },
-                            enabled = !busy,
-                        )
+                        val meta = cardMeta[info.name]
+                        Column {
+                            var failure by remember(thumbnailRetry) { mutableStateOf<FileFailure?>(null) }
+                            key(if (meta == null) thumbnailRetry else null) {
+                                DispImgCard(
+                                    info = info,
+                                    meta = meta,
+                                    onLoadMeta = { failure = viewModel.loadCardMeta(info.name) },
+                                    onPreview = { viewModel.openPreview(info.name) },
+                                    onDelete = { pendingDelete = info.name },
+                                    enabled = !busy,
+                                )
+                            }
+                            if (meta == null) {
+                                failure?.let { FileOperationError(it.operation, it.path, it.reason) }
+                            }
+                        }
                     }
                 }
             }
@@ -176,9 +197,10 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
         )
     }
 
-    previewFile?.let { file ->
+    preview?.let {
         DispImgPreviewDialog(
-            file = file,
+            file = it.file,
+            path = it.path,
             onDismiss = { viewModel.closePreview() },
         )
     }
@@ -213,13 +235,15 @@ fun DispImgScreen(viewModel: DispImgViewModel) {
 @Composable
 private fun DispImgPreviewDialog(
     file: File,
+    path: String,
     onDismiss: () -> Unit,
 ) {
-    val drawable by produceState<Drawable?>(null, file.path) {
+    val decoded by produceState<Result<Drawable>?>(null, file.path) {
         value = withContext(Dispatchers.IO) {
-            runCatching { ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) }.getOrNull()
+            runCatching { ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) }
         }
     }
+    val drawable = decoded?.getOrNull()
     DisposableEffect(drawable) {
         val anim = drawable as? AnimatedImageDrawable
         anim?.start()
@@ -260,8 +284,14 @@ private fun DispImgPreviewDialog(
                                 view.setImageDrawable(d)
                             },
                         )
+                    } else if (decoded == null) {
+                        CircularProgressIndicator()
                     } else {
-                        Text("无法加载预览")
+                        FileOperationError(
+                            operation = "预览扩列图原图",
+                            path = path,
+                            reason = decoded?.exceptionOrNull()?.message ?: "无法解码原图",
+                        )
                     }
                 }
             }

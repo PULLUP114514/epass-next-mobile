@@ -9,6 +9,7 @@ import cc.iccmc.epassnext.manager.MainActivity
 import kotlinx.coroutines.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
 import java.util.UUID
 import kotlin.random.Random
 
@@ -58,10 +59,80 @@ class WifiBoardTest {
                                 val end = SystemClock.elapsedRealtime()
                                 Log.i("WifiBoard", "bytes=$pos uploadMs=${middle-begin} downloadMs=${end-middle}")
                             } finally { if (created) http.files.remove(path) }
+                            verifyUploadRecovery(http)
                         }
                     }
                 }
             } finally { scenario.onActivity { NextWireless.disconnect() } }
+        }
+    }
+
+    private suspend fun verifyUploadRecovery(http: ManagementHttp) {
+        val peer = requireNotNull(NextWireless.identity)
+        val path = "/tmp/epass-" + UUID.randomUUID()
+        val original = "OLD".encodeToByteArray()
+        val replacement = "NEW".encodeToByteArray()
+        val payload = "PUT".encodeToByteArray()
+        var replaceAfterReadback = true
+        var replaceBeforeCommit = false
+        var renames = 0
+        var writes = 0
+        // Forward every frame to epnfiles. Only the timing of the competing
+        // write and the loss of the successful rename reply are simulated.
+        val client = WirelessFiles { frame ->
+            if (frame[6].toInt() == 21 && replaceBeforeCommit) {
+                replaceBeforeCommit = false
+                http.files.writeAtomic(path, original)
+            }
+            val reply = http.request("POST", "/v1/files", frame)
+            when (frame[6].toInt()) {
+                2 -> if (replaceAfterReadback) {
+                    replaceAfterReadback = false
+                    http.files.writeAtomic(path, replacement)
+                }
+                3 -> writes++
+                21 -> if ((12..15).all { reply[it].toInt() == 0 }) {
+                    renames++
+                    check(http.files.readFile(path, payload.size).contentEquals(payload))
+                    throw SocketTimeoutException("Simulated lost rename reply")
+                }
+            }
+            reply
+        }
+        suspend fun upload() {
+            val target = withBleFiles(peer) { files ->
+                val upload = files.beginDeviceUpload(path)
+                try {
+                    files.confirmDeviceUpload(upload)
+                } catch (e: Exception) {
+                    upload.handle.discard()
+                    throw e
+                }
+            }
+            client.uploadDeviceFile(target, payload.size.toLong(), http.files, { offset, count ->
+                payload.copyOfRange(offset.toInt(), offset.toInt() + count)
+            }) { _, _ -> }
+        }
+
+        http.files.writeAtomic(path, original)
+        try {
+            val conflict = runCatching { upload() }.exceptionOrNull()
+            check(conflict is IllegalStateException && conflict.message?.contains("目标已变化") == true) { "$conflict" }
+            check(!replaceAfterReadback && writes == 1 && renames == 0)
+            check(http.files.readFile(path, replacement.size).contentEquals(replacement))
+            replaceBeforeCommit = true
+            val late = runCatching { upload() }.exceptionOrNull()
+            check(late is IllegalStateException && late.message?.contains("目标已变化") == true) { "$late" }
+            check(!replaceBeforeCommit && writes == 2 && renames == 0)
+            check(http.files.readFile(path, original.size).contentEquals(original))
+            upload()
+            check(writes == 3 && renames == 1)
+            upload()
+            check(writes == 3 && renames == 1)
+            check(http.files.readFile(path, payload.size).contentEquals(payload))
+            Log.i("WifiBoard", "upload conflict preserved, lost reply verified, retry skipped")
+        } finally {
+            http.files.remove(path)
         }
     }
 }

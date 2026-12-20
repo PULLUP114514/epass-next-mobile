@@ -6,6 +6,7 @@ import cc.iccmc.epassnext.manager.material.OperatorLibrary
 import cc.iccmc.epassnext.wireless.NextWireless
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Log
 import cc.iccmc.epassnext.manager.material.CatalogItem
 import cc.iccmc.epassnext.manager.material.OnlineCatalog
@@ -24,6 +25,7 @@ import cc.iccmc.epassnext.manager.model.RemoteLoadProgress
 import cc.iccmc.epassnext.manager.model.RemoteMaterialInfo
 import cc.iccmc.epassnext.manager.model.TransferProgress
 import cc.iccmc.epassnext.manager.repository.WirelessLibraryDevice
+import cc.iccmc.epassnext.manager.ui.FileFailure
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -34,6 +36,20 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+internal suspend fun Application.materialDocumentName(uri: Uri): String = withContext(Dispatchers.IO) {
+    try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0)?.takeIf { it.isNotBlank() } else null
+        }
+    } catch (e: CancellationException) { throw e }
+    catch (_: Exception) { null } ?: uri.toString()
+}
+
+internal fun materialFailure(operation: String, path: String, error: Exception): FileFailure {
+    if (error is CancellationException) throw error
+    return FileFailure(operation, path, error.localizedMessage ?: error.javaClass.simpleName)
+}
 
 class MaterialsViewModel(
     private val application: Application
@@ -77,8 +93,11 @@ class MaterialsViewModel(
     private val _isRemoteAvailable = MutableStateFlow(false)
     val isRemoteAvailable: StateFlow<Boolean> = _isRemoteAvailable
 
-    private val _error = MutableStateFlow<String?>(null)
-    val error: StateFlow<String?> = _error
+    private val _error = MutableStateFlow<FileFailure?>(null)
+    val error: StateFlow<FileFailure?> = _error
+
+    private fun localPath(uuid: String, entry: String = "") =
+        "materials/$uuid" + if (entry.isEmpty()) "" else "/$entry"
 
     private val _activeTransfer = MutableStateFlow<TransferProgress?>(null)
     val activeTransfer: StateFlow<TransferProgress?> = _activeTransfer
@@ -105,11 +124,12 @@ class MaterialsViewModel(
 
     fun refreshLocal() {
         viewModelScope.launch {
+            if (_error.value?.operation == "读取本机素材") clearError()
             try {
                 _localMaterials.value = withContext(Dispatchers.IO) { localStore.listMaterials() }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load local materials", e)
-                _error.value = "加载本地素材失败: ${e.message}"
+                _error.value = materialFailure("读取本机素材", "materials/", e)
             }
         }
     }
@@ -133,6 +153,7 @@ class MaterialsViewModel(
         rescanInProgress = rescan
         viewModelScope.launch {
             _isLoading.value = true
+            if (_error.value?.operation == "读取设备素材") clearError()
             var readingCatalog = false
             try {
                 if (rescan) {
@@ -153,7 +174,8 @@ class MaterialsViewModel(
             } catch (e: Exception) {
                 if (generation != remoteLoadGeneration) return@launch
                 Log.e(TAG, "Failed to load remote materials", e)
-                _error.value = if (readingCatalog) "加载设备素材失败: ${e.message}" else "板端重扫失败：${e.message}"
+                _error.value = if (readingCatalog) materialFailure("读取设备素材", "/run/epass-operators/catalog.json", e)
+                    else materialFailure("重扫设备素材", "/assets\n/sd/assets", e)
             } finally {
                 if (generation == remoteLoadGeneration) {
                     rescanInProgress = false
@@ -187,18 +209,21 @@ class MaterialsViewModel(
     fun importZip(uri: Uri) {
         viewModelScope.launch {
             _isLoading.value = true
+            clearError()
+            var entry = ""
             try {
                 Log.i(TAG, "Importing material zip from $uri")
                 withContext(Dispatchers.IO) {
                     val input = application.contentResolver.openInputStream(uri)
                         ?: throw IllegalArgumentException("无法打开 zip 文件")
-                    ZipImport.import(application, input)
+                    ZipImport.import(application, input) { entry = it }
                 }
                 refreshLocal()
                 Log.i(TAG, "Material zip imported successfully")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to import material zip from $uri", e)
-                _error.value = "导入失败: ${e.message}"
+                val archive = application.materialDocumentName(uri)
+                _error.value = materialFailure("导入素材 ZIP", if (entry.isEmpty()) archive else "$archive\n$entry", e)
             } finally {
                 _isLoading.value = false
             }
@@ -206,7 +231,7 @@ class MaterialsViewModel(
     }
 
     internal val catalog = MutableStateFlow<List<CatalogItem>?>(null)
-    internal val catalogError = MutableStateFlow<String?>(null)
+    internal val catalogError = MutableStateFlow<FileFailure?>(null)
     internal val fetchingCatalog = MutableStateFlow(false)
     internal val importing = MutableStateFlow<CatalogItem?>(null)
     internal val importProgress = MutableStateFlow(0f)
@@ -221,7 +246,7 @@ class MaterialsViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                catalogError.value = "加载素材库失败 · ${e.message}"
+                catalogError.value = materialFailure("加载在线素材库", OnlineCatalog.MANIFEST, e)
             } finally {
                 fetchingCatalog.value = false
             }
@@ -234,12 +259,14 @@ class MaterialsViewModel(
         importing.value = item
         _error.value = null
         viewModelScope.launch {
+            var entry = ""
             try {
                 withContext(Dispatchers.IO) {
                     val file = File.createTempFile("next-", ".zip", application.cacheDir)
                     try {
                         OnlineCatalog.download(item, file) { importProgress.value = it }
-                        file.inputStream().use { ZipImport.import(application, it, item.uuid) }
+                        file.inputStream().use { ZipImport.import(application, it, item.uuid) { name -> entry = name } }
+                        entry = ""
                         _localMaterials.value = localStore.listMaterials()
                     } finally {
                         file.delete()
@@ -248,7 +275,8 @@ class MaterialsViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _error.value = "导入${item.name}失败 · ${e.message}"
+                val archive = "${item.name}\n${item.download}"
+                _error.value = materialFailure("导入在线素材", if (entry.isEmpty()) archive else "$archive\n$entry", e)
             } finally {
                 importing.value = null
             }
@@ -258,13 +286,16 @@ class MaterialsViewModel(
     fun exportZip(uuid: String, targetUri: Uri) {
         viewModelScope.launch {
             _isLoading.value = true
+            clearError()
+            var entry = ""
             try {
                 withContext(Dispatchers.IO) {
-                    ZipExport.export(application, uuid, targetUri)
+                    ZipExport.export(application, uuid, targetUri) { entry = it }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to export material $uuid", e)
-                _error.value = "导出失败: ${e.message}"
+                val target = application.materialDocumentName(targetUri)
+                _error.value = materialFailure("导出素材 ZIP", "${localPath(uuid, entry)}\n$target", e)
             } finally {
                 _isLoading.value = false
             }
@@ -274,14 +305,16 @@ class MaterialsViewModel(
     fun shareZip(uuid: String, displayName: String) {
         viewModelScope.launch {
             _isLoading.value = true
+            clearError()
+            var entry = ""
             try {
                 val intent = withContext(Dispatchers.IO) {
-                    MaterialZipShare.createShareIntent(application, uuid, displayName)
+                    MaterialZipShare.createShareIntent(application, uuid, displayName) { entry = it }
                 }
                 _shareIntent.emit(intent)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to share material $uuid", e)
-                _error.value = "分享失败: ${e.message}"
+                _error.value = materialFailure("分享素材 ZIP", "$displayName\n${localPath(uuid, entry)}", e)
             } finally {
                 _isLoading.value = false
             }
@@ -291,19 +324,20 @@ class MaterialsViewModel(
     fun downloadFromDevice(material: RemoteMaterialInfo) {
         viewModelScope.launch {
             _isLoading.value = true
+            clearError()
+            var source = "/" + material.storage.materialDirPath(material.dirName)
             try {
                 withTransferStore { store ->
-                    store.download(material, localStore) { name, bytes, total, isUpload ->
+                    store.download(material, localStore, onPath = { source = it }) { name, bytes, total, isUpload ->
                         _activeTransfer.value = TransferProgress(name, bytes, total, isUpload)
                     }
                 }
-                _activeTransfer.value = null
                 refreshLocal()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to download material ${material.dirName} from ${material.storage.name}", e)
-                _error.value = "下载失败: ${e.message}"
-                _activeTransfer.value = null
+                _error.value = materialFailure("下载素材到本机", source, e)
             } finally {
+                _activeTransfer.value = null
                 _isLoading.value = false
             }
         }
@@ -311,12 +345,13 @@ class MaterialsViewModel(
 
     fun deleteLocal(uuid: String) {
         viewModelScope.launch {
+            clearError()
             try {
-                localStore.delete(uuid)
+                withContext(Dispatchers.IO) { localStore.delete(uuid) }
                 refreshLocal()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to delete local material $uuid", e)
-                _error.value = "删除失败: ${e.message}"
+                _error.value = materialFailure("删除本机素材", localPath(uuid), e)
             }
         }
     }
@@ -324,12 +359,13 @@ class MaterialsViewModel(
     fun deleteRemote(material: RemoteMaterialInfo) {
         viewModelScope.launch {
             _isLoading.value = true
+            clearError()
             try {
                 withTransferStore { it.delete(material) }
                 refreshRemote()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to delete remote material ${material.dirName} from ${material.storage.name}", e)
-                _error.value = "删除失败: ${e.message}"
+                _error.value = materialFailure("删除设备素材", "/" + material.storage.materialDirPath(material.dirName), e)
             } finally {
                 _isLoading.value = false
             }

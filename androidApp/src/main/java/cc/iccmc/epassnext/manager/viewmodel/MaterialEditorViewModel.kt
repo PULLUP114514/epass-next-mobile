@@ -27,6 +27,7 @@ import cc.iccmc.epassnext.manager.model.SegmentTarget
 import cc.iccmc.epassnext.manager.model.TransitionConfig
 import cc.iccmc.epassnext.manager.model.TransitionType
 import cc.iccmc.epassnext.manager.model.VideoSegmentState
+import cc.iccmc.epassnext.manager.ui.FileFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -56,7 +57,8 @@ data class MaterialEditorUiState(
     val exportProgress: Float = 0f,
     val exportStage: String? = null,
     val createdUuid: String? = null,
-    val error: String? = null,
+    val error: FileFailure? = null,
+    val notice: String? = null,
     val currentPositionMs: Long = 0L,
     val isPlaying: Boolean = false,
 ) {
@@ -109,6 +111,13 @@ class MaterialEditorViewModel(
         playWhenReady = false
         volume = 0f
         addListener(object : Player.Listener {
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                _uiState.update { state ->
+                    val source = state.activeSegment.videoInfo?.displayName ?: currentPlayerUri?.toString().orEmpty()
+                    state.copy(error = materialFailure("预览视频", source, error))
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _uiState.update { it.copy(isPlaying = isPlaying) }
                 if (isPlaying) startPositionPolling()
@@ -129,6 +138,7 @@ class MaterialEditorViewModel(
                 it.copy(
                     isLoadingVideo = true,
                     error = null,
+                    notice = null,
                     createdUuid = null,
                     exportProgress = 0f,
                 )
@@ -167,10 +177,11 @@ class MaterialEditorViewModel(
                 syncPlayerSource()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to read video $uri", e)
+                val failure = materialFailure("读取视频", application.materialDocumentName(uri), e)
                 _uiState.update {
                     it.copy(
                         isLoadingVideo = false,
-                        error = "读取视频失败: ${e.message}",
+                        error = failure,
                     )
                 }
             }
@@ -214,7 +225,8 @@ class MaterialEditorViewModel(
             Uri.fromFile(file)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to crop material image", e)
-            _uiState.update { it.copy(error = "裁剪图片失败: ${e.message}") }
+            val failure = materialFailure("裁剪图片", application.materialDocumentName(sourceUri), e)
+            _uiState.update { it.copy(error = failure) }
             null
         }
     }
@@ -306,22 +318,25 @@ class MaterialEditorViewModel(
 
     fun createMaterial() {
         val state = _uiState.value
+        fun invalid(path: String, reason: String) {
+            _uiState.update { it.copy(error = FileFailure("生成素材", path, reason)) }
+        }
         if (!state.canExport) {
-            _uiState.update { it.copy(error = "请检查素材信息、loop / intro 视频设置") }
+            invalid(state.materialName, "请检查素材信息、loop / intro 视频设置")
             return
         }
         val loopInfo = state.loop.videoInfo ?: return
         val loopCrop = state.loop.cropRect ?: run {
-            _uiState.update { it.copy(error = "loop 裁切范围无效") }
+            invalid(loopInfo.displayName, "loop 裁切范围无效")
             return
         }
         val introRequest: SegmentRequest? = if (state.introEnabled) {
             val info = state.intro.videoInfo ?: run {
-                _uiState.update { it.copy(error = "已启用入场动画，请选择入场视频") }
+                invalid("intro.mp4", "已启用入场动画，请选择入场视频")
                 return
             }
             val crop = state.intro.cropRect ?: run {
-                _uiState.update { it.copy(error = "intro 裁切范围无效") }
+                invalid(info.displayName, "intro 裁切范围无效")
                 return
             }
             SegmentRequest(
@@ -342,6 +357,7 @@ class MaterialEditorViewModel(
                     exportStage = "准备导出",
                     createdUuid = null,
                     error = null,
+                    notice = null,
                 )
             }
             try {
@@ -380,16 +396,18 @@ class MaterialEditorViewModel(
                         isExporting = false,
                         exportProgress = 0f,
                         exportStage = null,
-                        error = "已取消生成",
+                        notice = "已取消生成",
                     )
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to create material", e)
+                val paths = listOfNotNull(state.materialName, loopInfo.displayName,
+                    state.intro.videoInfo?.displayName?.takeIf { state.introEnabled }).joinToString("\n")
                 _uiState.update {
                     it.copy(
                         isExporting = false,
                         exportStage = null,
-                        error = "生成素材失败: ${e.message}",
+                        error = materialFailure("生成素材 · ${it.exportStage.orEmpty()}", paths, e),
                     )
                 }
             } finally {
@@ -403,7 +421,7 @@ class MaterialEditorViewModel(
     }
 
     fun clearError() {
-        _uiState.update { it.copy(error = null) }
+        _uiState.update { it.copy(error = null, notice = null) }
     }
 
     fun consumeCreatedUuid() {

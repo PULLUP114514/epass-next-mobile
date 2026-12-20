@@ -136,10 +136,70 @@ class OperatorPackagesTest {
         assertEquals(listOf("begin", "keep", "end"), dev.actions)
     }
 
+    @Test fun directStagingRejectsInvalidLegacyPathsOnBothDisksBeforeContactingTheBoard() = runBlocking {
+        val dir = Files.createTempDirectory("operator-legacy").toFile()
+        try {
+            File(dir, "epconfig.json").writeText("""{"version":2,"uuid":"unit"}""")
+            File(dir, "bad:name").writeText("legacy")
+            val payload = MaterialPayload("unit", snapshotEntries(dir))
+            val dev = Device()
+            for (storage in MaterialStorage.entries) {
+                val failure = runCatching {
+                    OperatorPackages(dev).stage(operatorRequestId(), storage, payload, { fail("不应访问目标盘") }) { _, _, _, _ -> }
+                }.exceptionOrNull()
+                assertTrue(failure is IllegalArgumentException)
+                assertTrue(failure?.message.orEmpty().contains("bad:name"))
+            }
+            assertTrue(dev.actions.isEmpty())
+            assertTrue(dev.files.isEmpty())
+            // 清单解析只校验格式，实际下载前还会检查可移植性。
+            val rows = JSONArray()
+            for (file in payload.files) {
+                payload.requireCurrent(file)
+                rows.put(JSONObject().put("path", file.path).put("size", file.bytes).put("sha256", sha(file.file.readBytes())))
+            }
+            val manifest = JSONObject().put("files", rows).toString().encodeToByteArray()
+            assertEquals(payload.files.map { it.path }, OperatorPackages.parseManifest(manifest).map { it.path })
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun boardNameCollisionsIdentifyFailedDirectoryOrFileAndOtherErrorsArePreserved() = runBlocking {
+        val dir = Files.createTempDirectory("operator-conflict").toFile()
+        try {
+            File(dir, "epconfig.json").writeText("""{"loop":{"file":"folder/photo.png"}}""")
+            File(dir, "folder").mkdir()
+            File(dir, "folder/photo.png").writeText("image")
+            val payload = MaterialPayload("unit", snapshotEntries(dir))
+            val id = operatorRequestId()
+            val base = "/sd/assets/.epass-operators-$id"
+            val dev = Device()
+            dev.onRequest = { JSONObject().put("stage", "$base/data").put("manifest", "$base/manifest.json") }
+            for ((entry, errno) in listOf("folder" to 17L, "folder/photo.png" to 17L, "folder" to 28L)) {
+                val error = WirelessFiles.FileError(errno)
+                val device = object : LibraryDevice by dev {
+                    override suspend fun mkdir(path: String, parents: Boolean, desireStorage: String?) {
+                        if (path == "$base/data/$entry") throw error
+                    }
+                    override suspend fun uploadStagedFile(file: File, path: String, storage: String, progress: (Long, Long) -> Unit) {
+                        if (path == "$base/data/$entry") throw error
+                    }
+                }
+                val failure = runCatching {
+                    OperatorPackages(device).stage(id, MaterialStorage.SD, payload, {}) { _, _, _, _ -> }
+                }.exceptionOrNull()
+                if (errno == 17L) {
+                    assertTrue(failure?.message.orEmpty().contains(entry))
+                    assertSame(error, failure?.cause)
+                } else assertSame(error, failure)
+            }
+            assertTrue(dev.commits.isEmpty())
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun uploadUsesServerStagingAndVerifiableManifestWithIdempotentCommit() = runBlocking {
         val dir = Files.createTempDirectory("operator-src").toFile()
         try {
-            val cfg = """{"version":2,"uuid":"unit-a","name":"unit"}""".encodeToByteArray()
+            val cfg = """{"version":2,"uuid":"unit-a","name":"unit","loop":{"file":"icons/cover.png"}}""".encodeToByteArray()
             File(dir, "epconfig.json").writeBytes(cfg)
             val photo = File(dir, "icons/cover.png").also { it.parentFile!!.mkdirs(); it.writeBytes(byteArrayOf(29,5,2)) }
             val payload = MaterialPayload("unit-a", snapshotEntries(dir))
@@ -165,25 +225,61 @@ class OperatorPackagesTest {
         } finally { dir.deleteRecursively() }
     }
 
+    private fun Device.export(base: String, files: Map<String, ByteArray>): JSONArray {
+        val rows = JSONArray()
+        files.forEach { (name, bytes) ->
+            rows.put(JSONObject().put("path", name).put("size", bytes.size).put("sha256", sha(bytes)))
+            this.files["$base/$name"] = bytes
+        }
+        val manifest = JSONObject().put("files", rows).toString().encodeToByteArray()
+        val path = "/run/epass-operators/pack-${sha(manifest)}.json"
+        this.files[path] = manifest
+        onRequest = { req ->
+            if (req.getString("action") == "export") JSONObject().put("job", req.getString("job"))
+            else JSONObject().put("pending", false).put("error", 0).put("result", JSONObject().put("manifest", path))
+        }
+        return rows
+    }
+
+    @Test fun downloadChecksAllNamesAndConfigBeforeTransferringMedia() = runBlocking {
+        val dev = Device()
+        val base = "/sd/assets/pack"
+        val item = RemoteMaterialInfo(MaterialInfo("unit", "a", "", "", null), MaterialStorage.SD, "pack")
+        val valid = """"loop":{"file":"photo.png"}"""
+        for ((entry, fields, reason) in listOf(
+            Triple("bad?.png", valid, "bad?.png"),
+            Triple("Photo.png", valid, "冲突"),
+            Triple("a.bin", """"loop":{"file":"missing.png"}""", "loop.file"),
+            Triple("a.bin", """"loop":{"file":"bad\\x.png"}""", "loop.file"),
+            Triple("a.bin", """$valid,"icon":"../x"""", "icon"),
+            Triple("a.bin", """$valid,"overlay":{"options":{"elements":[{},{"image":"a:"}]}}""", "elements[1].image"),
+            Triple("a.bin", """$valid,"overlay":{"options":{"asset":"*.spc8"}}""", "overlay.options.asset"),
+        )) {
+            val dir = Files.createTempDirectory("operator-invalid").toFile()
+            try {
+                val json = """{"version":3,"uuid":"unit",$fields}"""
+                dev.export(base, mapOf("photo.png" to byteArrayOf(1), entry to byteArrayOf(2),
+                    "epconfig.json" to json.encodeToByteArray()))
+                var last = ""
+                val failure = runCatching {
+                    OperatorPackages(dev).download(item, dir, { last = it }) { _, _, _, _ -> }
+                }.exceptionOrNull()
+                assertTrue(failure.toString(), failure is IllegalArgumentException && reason in failure.message.orEmpty())
+                val validNames = entry == "a.bin"
+                assertEquals("$base/" + if (validNames) "epconfig.json" else entry, last)
+                assertEquals(if (validNames) listOf("epconfig.json") else emptyList(), dir.list()!!.toList())
+            } finally { dir.deleteRecursively() }
+        }
+    }
+
     @Test fun nestedExportChecksHashBeforeReturningAndRejectsUnsafeManifest(): Unit = runBlocking {
         val dev = Device()
         val dir = Files.createTempDirectory("operator-dst").toFile()
         try {
             val base = "/sd/assets/any-name"
-            val files = mapOf("epconfig.json" to """{"version":2,"uuid":"unit-a"}""".encodeToByteArray(),
+            val files = mapOf("epconfig.json" to """{"version":2,"uuid":"unit-a","loop":{"file":"nested/video.mp4"}}""".encodeToByteArray(),
                 "nested/video.mp4" to ByteArray(53) { it.toByte() })
-            val rows = JSONArray()
-            files.forEach { (name, bytes) ->
-                rows.put(JSONObject().put("path", name).put("size", bytes.size).put("sha256", sha(bytes)))
-                dev.files["$base/$name"] = bytes
-            }
-            val manifest = JSONObject().put("files", rows).toString().encodeToByteArray()
-            val path = "/run/epass-operators/pack-${sha(manifest)}.json"
-            dev.files[path] = manifest
-            dev.onRequest = { req ->
-                if (req.getString("action") == "export") JSONObject().put("job", req.getString("job"))
-                else JSONObject().put("pending", false).put("error", 0).put("result", JSONObject().put("manifest", path))
-            }
+            val rows = dev.export(base, files)
             val item = RemoteMaterialInfo(MaterialInfo("unit-a", "a", "", "", null), MaterialStorage.SD, "any-name")
             val manager = OperatorPackages(dev)
             manager.download(item, dir) { _, _, _, _ -> }

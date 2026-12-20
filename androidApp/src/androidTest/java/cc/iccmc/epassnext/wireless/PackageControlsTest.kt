@@ -28,6 +28,8 @@ class PackageControlsTest {
     @get:Rule val ui = createComposeRule()
 
     private companion object {
+        const val boot = "af926371-be0f-40be-9c61-d10d0b71d952\n"
+
         // apk mkpkg 生成的最小测试包，图标 a.png 排在 appconfig.json 之前。
         val packageBytes = java.util.Base64.getDecoder().decode(
             "QURCZHN0cdIrSM5O92FiAAMbJoYHQqkFicXFumWZKan5ugU5iZWpRSyGukVGQs8mrX02Zd+zrd0v1k99Nq39ye5t7EWZxcllZiac" +
@@ -44,7 +46,7 @@ class PackageControlsTest {
     }
 
     private class Fixture(val oldCatalog: Boolean = false) : LibraryDevice, PackageConnection {
-        override suspend fun catalog() = JSONObject(downloadFileBytes(PACKAGE_CATALOG).decodeToString())
+        override suspend fun catalog() = InstallCatalog(JSONObject(downloadFileBytes(PACKAGE_CATALOG).decodeToString()), boot)
         override suspend fun readIcon(path: String, limit: Int) = downloadFileBytes(path).also { require(it.size <= limit) }
         override suspend fun withWifi(action: suspend (LibraryDevice) -> Unit) = action(this)
 
@@ -58,6 +60,9 @@ class PackageControlsTest {
         var removed = false
         var installs = 0
         var prepares = 0
+        var preparedMount: Long? = null
+        var uploads = 0
+        private var prepared: JSONObject? = null
         var request: JSONObject? = null
         override suspend fun packageCommand(json: String): String {
             val q = JSONObject(json)
@@ -67,10 +72,16 @@ class PackageControlsTest {
                 "catalog" -> reply.put("path", "/run/epass-packages/catalog.json")
                 "prepare" -> {
                     prepares++
-                    assertEquals("nand", q.getString("storage"))
+                    if (preparedMount != null) {
+                        assertEquals("sd", q.getString("storage"))
+                        assertEquals(2147483680L, q.getLong("mount"))
+                        prepared = q.put("mount", preparedMount).put("boot", boot)
+                    } else assertEquals("nand", q.getString("storage"))
                     assertEquals("app", q.getString("scope"))
-                    reply.put("stage", "/overlay/persist/packages/jobs/$j/image.eppk")
+                    val root = if (preparedMount == null) "/overlay/persist/packages/jobs" else "/sd/.epass/packages/.jobs"
+                    reply.put("stage", "$root/$j/image.eppk")
                 }
+                "discard" -> Unit
                 "install" -> {
                     installs++
                     if (q.optBoolean("allowDowngrade")) {
@@ -104,6 +115,7 @@ class PackageControlsTest {
         }
         override suspend fun downloadFileBytes(remotePath: String): ByteArray {
             if (remotePath == deviceIconPath(hash)) return icon
+            if (remotePath.endsWith("/request.json")) return requireNotNull(prepared).toString().encodeToByteArray()
             assertEquals("/run/epass-packages/catalog.json", remotePath)
             val app = if (removed || oldCatalog) "" else """,{"id":"video_player","name":"视频播放器","scope":"app",
                 "package":"epass-video-player","selected":true,"uuid":"5794ae54-c5b6-4d78-8cdd-6cb5fa4f48d2",
@@ -113,7 +125,10 @@ class PackageControlsTest {
                 {"id":"quick_start","name":"快速上手","app_ver":"2","description":"了解通行证","scope":"system","source":"rom","version":"2-r0","state":"active"}$app]}""".encodeToByteArray()
         }
         override suspend fun uploadStagedFile(file: File, path: String, storage: String, progress: (Long,Long)->Unit) {
+            uploads++
+            assertEquals(if (preparedMount == null) "nand" else "sd", storage)
             assertTrue(path.endsWith("/image.eppk"))
+            assertEquals(storage == "sd", path.startsWith("/sd/.epass/packages/.jobs/"))
             assertArrayEquals(packageBytes, file.readBytes())
             progress(file.length(), file.length())
         }
@@ -257,6 +272,21 @@ class PackageControlsTest {
             assertEquals(1, dev.installs)
             ui.onNodeWithText("完成").performClick()
             ui.onNodeWithText("播放测试文件").assertDoesNotExist()
+        }
+    }
+
+    @Test fun stopsBeforeUploadIfPrepareBindsAnotherCard() {
+        val dev = Fixture()
+        withPackage(dev) {
+            awaitText("SD 卡")
+            ui.onNodeWithText("SD 卡").performClick()
+            dev.preparedMount = 2147483691L
+            ui.onNodeWithText("安装").performClick()
+            awaitText("设备已重启或 SD 卡已改变，请刷新后重新选择。")
+            assertEquals(1, dev.prepares)
+            assertEquals(0, dev.uploads)
+            assertEquals(0, dev.installs)
+            ui.onNodeWithText("查询上次任务").assertDoesNotExist()
         }
     }
 

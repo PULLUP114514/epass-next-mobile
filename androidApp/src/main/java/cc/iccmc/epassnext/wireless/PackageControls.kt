@@ -14,15 +14,29 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import cc.iccmc.epassnext.manager.repository.LibraryDevice
 import cc.iccmc.epassnext.manager.repository.WirelessLibraryDevice
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
 internal interface PackageConnection {
-    suspend fun catalog(): JSONObject
+    suspend fun catalog(): InstallCatalog
     suspend fun readIcon(path: String, limit: Int): ByteArray
     suspend fun withWifi(action: suspend (LibraryDevice) -> Unit)
+}
+
+private const val BOOT_ID = "/proc/sys/kernel/random/boot_id"
+
+// procfs reports size zero. Read the UUID and newline directly, before the
+// catalog so a reboot in between cannot authorize the next boot's mount.
+private suspend fun readInstallCatalog(readBoot: suspend () -> ByteArray,
+                                       readCatalog: suspend () -> JSONObject): InstallCatalog {
+    val boot = try { readBoot().decodeToString() }
+    catch (_: TimeoutCancellationException) { currentCoroutineContext().ensureActive(); null }
+    catch (e: CancellationException) { throw e }
+    catch (_: Exception) { null } // NAND operations do not require an SD identity.
+    return InstallCatalog(readCatalog(), boot)
 }
 
 @Composable
@@ -31,7 +45,10 @@ internal fun rememberPackageConnection(): PackageConnection? {
     val peer = NextWireless.identity ?: return null
     return remember(context, peer) {
         object : PackageConnection {
-            override suspend fun catalog() = readBleCatalog(peer)
+            override suspend fun catalog() = readInstallCatalog(
+                { withBleFiles(peer) { it.readRange(BOOT_ID, 0, 37) } },
+                { readBleCatalog(peer) },
+            )
 
             override suspend fun readIcon(path: String, limit: Int) =
                 withBleFiles(peer) { it.readFile(path, limit) }
@@ -49,7 +66,7 @@ internal fun rememberPackageConnection(): PackageConnection? {
 private class ConfirmDowngrade(val result: JSONObject) : Exception()
 private class CompletedJobError(message: String) : Exception(message)
 
-private class Packages(private val device: LibraryDevice, private val system: Boolean) {
+internal class Packages(private val device: LibraryDevice, private val system: Boolean) {
     private suspend fun send(req: JSONObject): JSONObject {
         val reply = JSONObject(device.packageCommand(req.toString()))
         val err = reply.optInt("error")
@@ -59,7 +76,8 @@ private class Packages(private val device: LibraryDevice, private val system: Bo
                 16 -> "应用正在运行，请退出后重试"
                 19 -> "存储卡已移除，请重新选择"
                 116 -> "设备版本或存储卡已改变，请刷新后重试"
-                28 -> "存储空间不足"
+                28 -> if ((reply.optJSONObject("request") ?: req).optString("storage") == "sd")
+                    "SD 卡空间不足，请为安装包和解包文件留出空间。" else "系统盘空间不足"
                 74 -> "文件校验失败，请重新选择安装包"
                 93 -> "软件包与设备的平台、架构或系统接口不兼容"
                 95 -> when {
@@ -75,10 +93,14 @@ private class Packages(private val device: LibraryDevice, private val system: Bo
         return reply
     }
 
-    suspend fun catalog(): JSONObject {
+    suspend fun catalog() = readInstallCatalog({
+        val boot = ByteArrayOutputStream()
+        device.readPackageFile(BOOT_ID, 37, boot::write)
+        boot.toByteArray()
+    }) {
         val path = send(JSONObject().put("action", "catalog")).getString("path")
         require(path == PACKAGE_CATALOG)
-        return JSONObject(device.downloadFileBytes(path).decodeToString()).also { it.packageDevice() }
+        JSONObject(device.downloadFileBytes(path).decodeToString()).also { it.packageDevice() }
     }
 
     suspend fun poll(job: String): JSONObject = withTimeout(90_000) {
@@ -95,17 +117,50 @@ private class Packages(private val device: LibraryDevice, private val system: Bo
                        onSubmit: () -> Unit, progress: (Long, Long) -> Unit) {
         val req = JSONObject().put("storage", state.storage).put("job", job)
             .put("scope", if (system) "system" else "app")
-        val stage = send(req.put("action", "prepare")).getString("stage")
-        check(stage == "/overlay/persist/packages/jobs/$job/image.eppk")
-        if (state.removal != null) {
-            req.put("action", "remove").put("id", state.removal.getString("id"))
-        } else {
-            val info = requireNotNull(state.info)
-            device.uploadStagedFile(requireNotNull(state.file), stage, "nand", progress)
-            req.put("action", "install").put("targetPackage", info.pkg).put("targetVersion", info.version)
-            if (target?.downgrade == true) {
-                req.put("allowDowngrade", true).put("fromVersion", target.current)
+        val card = if (state.storage == "sd") {
+            requireNotNull(state.card) { "无法确认 SD 卡，请刷新后重新选择。" }
+        } else null
+        if (card != null) req.put("mount", card.mount).put("boot", card.boot)
+        val prep = JSONObject(req.toString()).put("action", "prepare")
+        if (state.removal == null) prep.put("bytes", requireNotNull(state.file).length())
+        val preparedJob = send(prep)
+        try {
+            val dir = "/overlay/persist/packages/jobs/$job"
+            if (card != null) {
+                // Verify the persisted identity the worker will consume, even
+                // with firmware that ignores a mount supplied to prepare.
+                val prepared = try {
+                    JSONObject(device.downloadFileBytes("$dir/request.json").decodeToString())
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { error("无法核对安装任务的 SD 卡，请刷新后重新选择。") }
+                check(prepared.optString("job") == job && prepared.optString("action") == "prepare" &&
+                    prepared.optString("scope") == req.getString("scope") && prepared.optString("storage") == "sd" &&
+                    prepared.packageMount("mount") == card.mount && prepared.optString("boot") == card.boot) {
+                    "设备已重启或 SD 卡已改变，请刷新后重新选择。"
+                }
             }
+            if (state.removal != null) {
+                req.put("action", "remove").put("id", state.removal.getString("id"))
+            } else {
+                val info = requireNotNull(state.info)
+                val root = if (card == null) dir else "/sd/.epass/packages/.jobs/$job"
+                val stage = "$root/image.eppk"
+                check(preparedJob.optString("stage") == stage) {
+                    "设备返回的安装暂存位置不正确，请更新设备固件后重试。"
+                }
+                device.uploadStagedFile(requireNotNull(state.file), stage, state.storage, progress)
+                req.put("action", "install").put("targetPackage", info.pkg).put("targetVersion", info.version)
+                if (target?.downgrade == true) {
+                    req.put("allowDowngrade", true).put("fromVersion", target.current)
+                }
+            }
+            currentCoroutineContext().ensureActive()
+        } catch (e: Exception) {
+            // Never discard after submission: a lost reply can hide a live worker.
+            withContext(NonCancellable) {
+                runCatching { withTimeout(3_000) { send(req.put("action", "discard")) } }
+            }
+            throw e
         }
         onSubmit()
         send(req)
@@ -136,7 +191,9 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                              onBusy: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var data by remember(connection) { mutableStateOf<JSONObject?>(null) }
+    var listing by remember(connection) { mutableStateOf<InstallCatalog?>(null) }
+    val data = listing?.data
+    val card = listing?.card
     var status by remember(connection) { mutableStateOf("") }
     var reading by remember(connection) { mutableStateOf(false) }
     var job by rememberSaveable { mutableStateOf<String?>(null) }
@@ -158,7 +215,7 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
         if (system) showProgress()
         scope.launch {
             try {
-                data = requireNotNull(connection).catalog()
+                listing = requireNotNull(connection).catalog()
             } catch (e: TimeoutCancellationException) { status = "读取超时，请重试。" }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { status = e.message ?: "读取失败，请重试。" }
@@ -258,6 +315,10 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
             dialog = working.copy(message = label, percent = percent)
         }
         fun fail(message: String) {
+            if (state.storage == "sd") {
+                listing = null
+                status = ""
+            }
             dialog = working.copy(phase = InstallPhase.FAILED, file = null, message = message)
         }
         update(if (resume != null) "正在查询结果…" else if (removing) "正在移除…" else "正在准备安装…")
@@ -286,7 +347,7 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                 val message = if (state.info == null && state.removal == null)
                     "${result.optString("name", what)}$label。" else "$what$label。"
                 try {
-                    data = packages.catalog()
+                    listing = packages.catalog()
                     status = ""
                 } catch (e: CancellationException) {
                     if (e !is TimeoutCancellationException) throw e
@@ -311,10 +372,13 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
     }
 
     dialog?.let { state ->
-        val check = remember(state, data) {
+        val check = remember(state, data, card) {
             runCatching {
-                if (state.phase == InstallPhase.CONFIRM) state.info?.target(data, system, state.storage, state.deviceVersion)
-                else null
+                if (state.phase != InstallPhase.CONFIRM) return@runCatching null
+                if (state.storage == "sd" && data != null) {
+                    require(card != null && state.card == card) { "设备已重启或 SD 卡已改变，请刷新后重新选择。" }
+                }
+                state.info?.target(data, system, state.storage, state.deviceVersion)
             }
         }
         val target = check.getOrNull()
@@ -324,9 +388,9 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
         val display = if (failure == null) state else InstallState(InstallPhase.FAILED, message = failure)
         val pending = job?.takeIf { state.phase == InstallPhase.FAILED && failure == null }
         PackageInstaller(display, system, connection, target,
-            canChooseStorage = !system && state.info?.sd == true && (data?.optLong("sdMount") ?: 0L) > 0,
+            canChooseStorage = !system && state.info?.sd == true && card != null,
             ready = enabled && (state.phase != InstallPhase.CONFIRM || data != null),
-            onStorage = { dialog = state.copy(sd = it, deviceVersion = null) },
+            onStorage = { dialog = state.copy(card = if (it) card else null, deviceVersion = null) },
             onConnect = { picker = true }, onConfirm = { runJob(state, target) },
             onClose = { opening?.cancel(); dialog = null },
             onPoll = if (pending == null) null else ({ runJob(state, null, pending) }))
@@ -334,7 +398,7 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
     if (picker) BlePicker { picker = false }
     if (system) {
         SystemUpdates(source, data, connected, busy, status, onConnect = { picker = true },
-            refresh = { data = null; readCatalog() }, onLocalPackage = { pick.launch(arrayOf("*/*")) },
+            refresh = { listing = null; readCatalog() }, onLocalPackage = { pick.launch(arrayOf("*/*")) },
             onPackage = { openPackage(remote = it) }, showProgress = showProgress)
         if (data == null) return
         TextButton(onClick = { installed = !installed }) {
@@ -398,8 +462,9 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                             PackageDescription(row.optString("description"))
                             Text("${packageStorage(src)} · $state", style = MaterialTheme.typography.bodySmall)
                         }
-                        if (src == "nand" || src == "sd") TextButton(enabled = enabled,
-                            onClick = { dialog = InstallState(InstallPhase.CONFIRM, removal = row) }) { Text("移除") }
+                        if (src == "nand" || src == "sd") TextButton(enabled = enabled && (src != "sd" || card != null),
+                            onClick = { dialog = InstallState(InstallPhase.CONFIRM, removal = row,
+                                card = if (src == "sd") card else null) }) { Text("移除") }
                     }
                 }
             }

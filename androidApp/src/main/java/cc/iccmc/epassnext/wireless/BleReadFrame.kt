@@ -16,7 +16,21 @@ internal suspend fun exchangeBleFile(
     val id = frame.getInt(8)
     val op = frame.getShort(6).toInt()
     require(frame.getInt(0) == 0x31534645 && frame.getShort(4).toInt() == 1 && id != 0 &&
-        op in setOf(1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 19)) { "蓝牙通道不支持此操作" }
+        op in setOf(1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 19, 20, 21, 22)) { "蓝牙通道不支持此操作" }
+    if (op in 20..22) {
+        val length = frame.getInt(28)
+        val extra = request.size - 32 - length
+        require(length in 1..request.size - 32 && frame.getInt(12) == 0 && frame.getLong(16) == 0L &&
+            frame.getInt(24) == extra && (if (op == 20) extra > 0 else extra == 0)) { "蓝牙上传请求无效" }
+        val name = request.decodeToString(32, 32 + length, throwOnInvalidSequence = true)
+        require(name.startsWith('/') && safeRelativePath(name.drop(1)) &&
+            name.substringAfterLast('/').matches(Regex("[.]epass-upload-[0-9a-f]{1,16}"))) { "上传暂存路径无效" }
+        if (op == 20) {
+            val dest = request.decodeToString(32 + length, throwOnInvalidSequence = true)
+            require(dest.startsWith('/') && safeRelativePath(dest.drop(1)) &&
+                dest.substringBeforeLast('/') == name.substringBeforeLast('/')) { "上传目标路径无效" }
+        }
+    }
     if (op == 5) {
         require(frame.getInt(12) == 0 && frame.getLong(16) == 0L && frame.getInt(24) == 0 &&
             frame.getInt(28) == request.size - 32) { "蓝牙新建文件夹请求无效" }

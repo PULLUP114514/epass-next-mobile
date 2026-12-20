@@ -166,7 +166,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
                     Text(listOfNotNull(current?.version, selected.title).joinToString(" → "))
                     if (selected.warning.isNotEmpty()) Text(selected.warning, color = MaterialTheme.colorScheme.error)
                     val targets = selected.online?.targets?.joinToString("、") ?: "包内全部 OTA 固件（包括可选项）"
-                    Text("通过 Wi-Fi 安装 $targets，完成后自动重启。请保持供电，写入中断可能需要救援。")
+                    Text("通过 Wi-Fi 安装 $targets，完成后自动重启。上次未提交的 BMC 暂存将被清除。请保持供电，写入中断可能需要救援。")
                 }
             },
             confirmButton = { TextButton(enabled = canInstall && peer != null, onClick = {

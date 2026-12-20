@@ -40,9 +40,11 @@ internal data class MaterialPayload(val uuid: String, val files: List<MaterialPa
 internal fun estimatedSpace(payloads: List<MaterialPayload>, block: Long): Long =
     payloads.fold(block) { sum, item -> Math.addExact(sum, item.allocation(block)) }
 
-internal fun LocalMaterialStore.payload(uuid: String): MaterialPayload {
-    require(safeName(uuid)) { "素材标识无效" }
-    val entries = snapshotEntries(materialDir(uuid))
+internal fun LocalMaterialStore.payload(uuid: String): MaterialPayload = materialPayload(materialDir(uuid), uuid)
+
+internal fun materialPayload(directory: File, uuid: String): MaterialPayload {
+    require(safeName(uuid)) { "素材标识无效：$uuid" }
+    val entries = snapshotEntries(directory)
     val config = entries.singleOrNull { it.path == "epconfig.json" } ?: error("素材缺少 epconfig.json")
     require(EpConfig.parse(config.file.readText()).uuid == uuid) { "本地素材标识与目录不符" }
     return MaterialPayload(uuid, entries)
@@ -59,7 +61,7 @@ internal fun snapshotEntries(directory: File): List<MaterialPayloadFile> {
 
 private fun inspectEntry(root: File, file: File): MaterialPayloadFile {
     val path = file.relativeTo(root).invariantSeparatorsPath
-    require(safeRelativePath(path) && file.canonicalFile == file) { "素材路径已改变" }
+    require(safeRelativePath(path) && file.canonicalFile == file) { "素材路径无效或已改变：$path" }
     val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     require(attrs.isRegularFile) { "本地素材包含非普通文件：$path" }
     return MaterialPayloadFile(file, path, attrs.size(), attrs.lastModifiedTime(), attrs.fileKey())

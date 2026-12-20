@@ -239,7 +239,7 @@ internal fun OtaControls() {
         if (uri != null) { file = uri.toString(); fileName = name(uri) }
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("写入${target.title}？") },
-        text = { Text("${session.identity?.optString("device_id") ?: session.linkName}\n$fileName\n通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 写入，请保持设备供电。") },
+        text = { Text("${session.identity?.optString("device_id") ?: session.linkName}\n$fileName\n通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 写入，请保持设备供电。上次未提交的 BMC 暂存将被清除。") },
         confirmButton = { TextButton(onClick = {
             confirm = false
             session.ota(context, target, Uri.parse(requireNotNull(file)), useWifi)

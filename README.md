@@ -51,7 +51,8 @@ python3 tools/android_manifest.py "$SIGNED_APK" "$OUTPUT" --changelog "$CHANGELO
 - 手机「设备 → 文件管理」默认打开通行证的 `/root`。滑到列表末尾附近会自动读取下一页。点路径中的目录名可返回该级，点铅笔图标可直接打开路径。打开文件后可预览文本、十六进制或图片。点「跳转」可输入字节偏移量，例如 `256` 或 `0x100`。
 - 在手机「设备 → 文件管理」进入目标目录，点右上角的「新建文件夹」，输入名称后点「创建」。手机通过蓝牙创建文件夹并刷新列表，无需启动热点。此功能需要支持蓝牙 `mkdir` 的 BMC 固件。同名文件或文件夹不会被覆盖。
 - 在手机「设备 → 文件管理」打开文件，点「下载」。手机接收完整文件并核对长度后才让你选择保存位置。取消选择会删除临时文件。
-- 文件管理上传时可编辑设备目标路径，校验通过后才覆盖同名文件。上传或下载不超过 64 KiB 的文件用蓝牙，更大的文件自动申请临时 Wi-Fi。最后一个使用热点的操作结束后会关闭热点，Android 需要时会弹出系统联网授权。
+- 文件管理上传时可编辑设备目标路径。首次请求绑定原目标，覆盖同名文件前再次核对原文件的状态和内容。遇到同名变更请刷新后重新确认。此功能需要支持条件提交的 BMC 与 Linux 文件服务，详见[文件操作限制](docs/文件操作限制.md)。上传、下载或核对的文件不超过 64 KiB 时使用蓝牙，超过时申请临时 Wi-Fi。最后一个使用热点的操作结束后会关闭热点，Android 需要时会弹出系统联网授权。
+- 两块盘采用相同的[文件操作限制](docs/文件操作限制.md)。点错误提示左侧的信息图标，可查看具体文件、失败操作、原因和命名规则。
 - 「设备 → 调试工具」集中提供设备控制、强制校时、实时日志、诊断采集、网络配置和设备信息。无线终端从设备页进入。
 
 上述功能需要配套的 BMC、Linux 文件服务和主界面。设备端操作见 [ePass Next 指南](https://epnext.iccmc.cc/docs)。
@@ -78,7 +79,9 @@ python3 tools/android_manifest.py "$SIGNED_APK" "$OUTPUT" --changelog "$CHANGELO
 
 设备支持指定管理热点信道且手机主 Wi-Fi 在 2.4 GHz 信道 1～11 时，手机会请求同信道热点。排查双连接卡顿可用 `adb shell cmd wifi status` 核对两条连接的频率，使用 `adb logcat -s ePassCast:D` 查看硬编码目标码率的变化和结束回执。
 
-已配对的开发机可通过 `./gradlew :androidApp:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=cc.iccmc.epassnext.wireless.WifiBoardTest -Pandroid.testInstrumentationRunnerArguments.epassAddress="$BMC_MAC"` 验证真实热点下的普通文件原子替换和批量读写。测试使用设备 `/tmp` 下的随机路径，结果见 `adb logcat -s WifiBoard:I`。未指定地址时跳过此测试。
+已配对的开发机可通过 `./gradlew :androidApp:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=cc.iccmc.epassnext.wireless.WifiBoardTest -Pandroid.testInstrumentationRunnerArguments.epassAddress="$BMC_MAC"` 验证真实热点下的普通文件原子替换和批量读写。未指定地址时跳过此测试。
+
+测试还会通过蓝牙核对目标，再通过 Wi-Fi 上传。分别在暂存文件回读后和手机复核完成后替换同名目标，检查上传是否停止并保留新内容。另一次上传会在设备改名成功后模拟回执丢失，检查管理器能否确认结果，并在重试时跳过重复写入。测试只使用设备 `/tmp` 下的随机路径，结果见 `adb logcat -s WifiBoard:I`。
 
 需要从设备控制手机时，在投屏启动弹窗中勾选「投屏时使用蓝牙键鼠」。发出第一帧后，管理器自动切换到键鼠地址。首次使用需确认 Android 系统蓝牙配对，取消配对仍可继续共享画面。滑动触摸条滚动，轻触左键，长按右键，短按机身键打开菜单输入字符或移动鼠标。共享单个应用时，键鼠仍操作手机当前前台窗口。
 
@@ -139,6 +142,8 @@ App 自动通过 BLE 向 Linux 查询 NAND、SD 的可用字节和分配块大�
 
 底栏「扩列图」直接展示设备 `/dispimg` 目录内的图片，不维护手机本地库。连接蓝牙后即可读取文件名列表与板端生成的最长边 240 像素 JPEG 缩略图（按原图 SHA-256 本地缓存），删除和刷新直接通过蓝牙完成。点右上角「＋」从相册选图，可在 9:16 裁剪框内双指缩放、拖动、旋转 90° 或切换「完整显示」补黑边，确认后输出 720 × 1280 JPEG 上传至设备（超过 64 KiB 自动使用临时 Wi-Fi）。点卡片可查看原图（含 GIF 动图预览）。
 
+上传前管理器会按 JPEG 文件大小和设备分配块检查 NAND 容量。写入暂存图后须为系统留出至少 5 MiB，覆盖同名图片时也要先放得下整张新图。预检空间不足时不会启动临时 Wi-Fi。蓝牙和 Wi-Fi 上传过程中，设备还会复查容量。如果提示空间不足，请先删除不再需要的扩列图或其他 NAND 文件，再重新上传。SD 卡的可用空间不计入这项检查。
+
 ### 开机 Logo
 
 在「设备 → 开机 Logo」导入图片后，用 [CanHub Android Image Cropper](https://github.com/CanHub/Android-Image-Cropper) 的正方形选框拖动取景、调整边角或双指缩放。可以旋转和重置。点「完成」后按原图选区生成 480 × 480 画面，点「使用全图」则等比居中并补黑边。「重新裁剪」从原图打开上一次的选区，取消不会替换原有画面。
@@ -166,8 +171,12 @@ Android 管理器从同一工作区的 `f1c_epass/devmanager` 迁入。投屏模
 
 打开本地文件或在线选包时，管理器在手机上解析 .eppk，检查包头、目录、文件摘要及应用配置。损坏的包直接报错。安装弹窗显示包内图标和 `appconfig.json` 提供的名称、简介、应用版本。已安装列表使用设备清单并按摘要缓存图标。系统组件使用设备提供的显示名。比较修订号和确认降级时显示完整包版本。
 
-设备已挂载 SD 卡且应用支持时，可在弹窗里选择系统盘或 SD 卡。确认后才传输已检查的副本。下载、安装、移除和操作结果均在弹窗中显示。取消或操作结束后释放临时文件。
+设备已挂载 SD 卡且应用支持时，可在弹窗里选择系统盘或 SD 卡。确认后才传输已检查的副本。安装到 SD 卡或移除卡上的应用时，管理器会核对设备本次启动标识和卡的挂载标识。换卡、重新挂载或设备重启后，请刷新列表再确认。下载、安装、移除和操作结果均在弹窗中显示。取消或操作结束后释放临时文件。
 
 检查版本时通过加密蓝牙获取运行清单。安装和移除使用临时 WLAN。手机默认网络可能仍为移动数据或 VPN，已连接的热点需在实际 Wi-Fi 路由上通过设备挑战校验才能复用。临时 WLAN 由 Android 按设备授权。
 
-确认后自动校验 ZIP 并依次写入包内全部 OTA 目标（BMC、OpenSBI、Linux 启动镜像和根文件系统），提交后请求重启。CH32 随 BMC 更新。齿轮救援时通过「⋮ → 单镜像救援」直接选择镜像。环境变量 `EPASS_TEST_RELEASE` 可指定系统 ZIP 的绝对路径，运行 `./gradlew :androidApp:testDebugUnitTest` 验证构建产物，运行 `./gradlew :androidApp:connectedDebugAndroidTest` 检查两个入口的清单与移除交互。
+整包更新至少需要 Linux 启动镜像和根文件系统，并须包含发布清单指定的默认更新目标。确认后会校验 ZIP，依次写入包内全部 OTA 目标，提交成功后请求重启。CH32 随 BMC 更新。齿轮救援时通过「⋮ → 单镜像救援」直接选择镜像。Linux 启动镜像请选择同时包含设备树和内核的完整 `boot.itb`。
+
+本轮不更新 BMC 时，管理器会先清除上次暂存但未提交的 BMC。最终提交前会再次核对暂存状态。若提示提交结果待确认，请先检查设备状态和版本，避免重复提交。
+
+环境变量 `EPASS_TEST_RELEASE` 可指定系统 ZIP 的绝对路径，运行 `./gradlew :androidApp:testDebugUnitTest` 验证构建产物，运行 `./gradlew :androidApp:connectedDebugAndroidTest` 检查两个入口的清单与移除交互。
