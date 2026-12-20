@@ -87,17 +87,19 @@ private suspend fun uploadDocument(
 ) = withContext(Dispatchers.IO) {
     var handle: WirelessFiles.Upload? = null
     var cache: File? = null
+    var renewal: kotlinx.coroutines.Job? = null
     try {
         val target = withBleFiles(peer) { files ->
-            // The return from withBleFiles can itself be cancelled.
-            files.beginDeviceUpload(path).also { handle = it.handle }
-        }
-        // A document provider or the system's hotspot prompt can take longer
-        // than the server's 120 s lease. Stop polling before writing or renaming.
-        val keepAlive = launch {
-            while (true) {
-                delay(45_000)
-                withBleFiles(peer) { it.refreshUpload(target.handle.temporary) }
+            files.beginDeviceUpload(path) { reserved ->
+                handle = reserved
+                // Keep the lease alive even while one page or the final digest
+                // is blocked. Never race a subsequent stat against publication.
+                renewal = launch {
+                    while (true) {
+                        delay(45_000)
+                        withBleFiles(peer) { it.refreshUpload(reserved.temporary) }
+                    }
+                }
             }
         }
         suspend fun send(wifi: WirelessFiles?) {
@@ -128,7 +130,7 @@ private suspend fun uploadDocument(
                         owner.ensureActive()
                         source.seek(offset)
                         ByteArray(count).also { source.readFully(it) }
-                    }) { done, total ->
+                    }, stopRenewal = { renewal?.cancel() }) { done, total ->
                         progress(if (done == total) "正在回读校验…" else "$link · 已上传 $done / $total B",
                             fileTransferFraction(done, total))
                     }
@@ -136,11 +138,9 @@ private suspend fun uploadDocument(
             }
             if (needsFileWifi(size) && wifi == null) {
                 withWifiFiles(context, peer) {
-                    keepAlive.cancelAndJoin()
                     write(it)
                 }
             } else {
-                keepAlive.cancelAndJoin()
                 if (wifi != null && needsFileWifi(size)) write(wifi) else withBleFiles(peer, ::write)
             }
         }
@@ -149,9 +149,10 @@ private suspend fun uploadDocument(
             if (needsFileWifi(target.original?.size ?: 0L)) withWifiFiles(context, peer) { send(it) }
             else send(null)
         } finally {
-            keepAlive.cancel()
+            renewal?.cancelAndJoin()
         }
     } finally {
+        renewal?.cancel()
         cache?.delete()
         runCatching { handle?.discard() }
     }
@@ -161,10 +162,15 @@ private suspend fun uploadDocument(
 fun DeviceFilesPage() {
     // Keep the picker registered even if the device disconnects while saving.
     val downloads = viewModel<DeviceDownloads>()
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
+    val journal = remember { DownloadJournal(context.noBackupFilesDir) }
+    LaunchedEffect(downloads) { downloads.recover(journal) }
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri == null) downloads.finish(null)
-        else downloads.finish { requireNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入目标文件" } }
+        else downloads.finish(journal, uri.toString()) {
+            requireNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入目标文件" }
+        }
     }
     val peer = NextWireless.identity
     if (!NextWireless.connected || peer == null) {
@@ -214,6 +220,7 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
     var destination by rememberSaveable { mutableStateOf("") }
     var jump by rememberSaveable { mutableStateOf<String?>(null) }
     var newFolder by rememberSaveable(path) { mutableStateOf(false) }
+    var directoryChanged by remember(path, retry) { mutableStateOf(false) }
     var readError by remember(path, retry, cursor) { mutableStateOf("") }
     if (newFolder && stat?.directory == true) {
         NewFolderDialog(path, busy, onDismiss = { newFolder = false }) { target ->
@@ -347,7 +354,7 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
             when {
                 meta.directory -> {
                     val page = withBleFiles(peer) { it.listPage(source, offset) }
-                    names.addAll(page.names.filter(seen::add))
+                    names.addAll(page.accept(seen))
                     next = page.next
                 }
                 meta.regular -> {
@@ -360,6 +367,11 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                 else -> error = FileFailure("打开文件", source, "此条目是符号链接或特殊文件。")
             }
         } catch (e: CancellationException) { throw e }
+        catch (e: WirelessFiles.DirectoryChanged) {
+            directoryChanged = true
+            next = null
+            readError = e.message.orEmpty()
+        }
         catch (e: Exception) { readError = e.localizedMessage ?: "读取失败" }
         finally { loading = false }
     }
@@ -394,7 +406,9 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                 else -> "打开设备路径"
             }
             FileOperationError(operation, path, readError, Modifier.weight(1f))
-            TextButton(enabled = !busy, onClick = { readAttempt++ }) { Text("重试") }
+            TextButton(enabled = !busy, onClick = { if (directoryChanged) retry++ else readAttempt++ }) {
+                Text(if (directoryChanged) "刷新" else "重试")
+            }
         }
         if (stat?.directory == true) key(path, retry) {
             DirectoryList(peer, path, names, next, busy || readError.isNotEmpty() || jump != null || upload != null || newFolder,

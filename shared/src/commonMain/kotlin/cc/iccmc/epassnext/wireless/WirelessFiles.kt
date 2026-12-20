@@ -212,11 +212,22 @@ class WirelessFiles(
 
     fun isDirectory(path: String) = stat(path).directory
 
-    data class DirectoryPage(val names: List<String>, val next: Long?)
+    class DirectoryChanged : IllegalStateException("目录已变化，请刷新后重试")
+
+    data class DirectoryPage(val names: List<String>, val next: Long?) {
+        fun accept(seen: MutableSet<String>): List<String> {
+            if (names.any { it in seen } || names.toSet().size != names.size) throw DirectoryChanged()
+            seen.addAll(names)
+            return names
+        }
+    }
 
     fun listPage(path: String, cursor: Long): DirectoryPage {
         require(cursor >= 0)
-        val reply = call(4, path, cursor, 1916)
+        val reply = try { call(4, path, cursor, 1916) } catch (e: FileError) {
+            if (e.errno == 116L) throw DirectoryChanged()
+            throw e
+        }
         if (reply.data.isEmpty()) return DirectoryPage(emptyList(), null)
         val names = mutableListOf<String>()
         var pos = 0
@@ -230,16 +241,23 @@ class WirelessFiles(
             names.add(name)
             pos += length
         }
-        check(reply.next > cursor) { "设备返回的目录游标无效" }
+        // FS_LIST v1 also accepts legacy ordinal cursors. Versioned replies
+        // carry the generation in the high word and advance only the low word.
+        val generation = reply.next ushr 32
+        if (reply.next <= cursor || (cursor != 0L && generation != cursor ushr 32) ||
+            (generation != 0L && (reply.next ushr 62 != 1L || reply.next and 0xffffffffL == 0L))) {
+            throw DirectoryChanged()
+        }
         return DirectoryPage(names, reply.next)
     }
 
     fun list(path: String): List<String> {
         val names = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
         var cursor = 0L
         while (true) {
             val page = listPage(path, cursor)
-            names.addAll(page.names)
+            names.addAll(page.accept(seen))
             check(names.size <= 65536) { "目录项数量过多" }
             cursor = page.next ?: return names
         }
@@ -266,6 +284,12 @@ class WirelessFiles(
 
     fun readTo(path: String, size: Long, consume: (ByteArray) -> Unit) {
         require(size >= 0)
+        readContents(path, size, consume)
+        val end = stat(path)
+        check(end.regular && end.size == size) { "设备文件大小已变化，请重新下载" }
+    }
+
+    private fun readContents(path: String, size: Long, consume: (ByteArray) -> Unit) {
         val window = if (size > 1916) batch?.invoke() else null
         if (window != null) {
             readPackageFile(path, size, window.frameSize, window.count, window.exchange, consume)

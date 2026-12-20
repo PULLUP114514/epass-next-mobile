@@ -54,6 +54,41 @@ internal suspend fun saveDownload(file: File, size: Long, open: () -> OutputStre
     }
 }
 
+// SavedStateHandle is snapshotted when an activity stops. A process killed
+// mid-copy may have no snapshot after the document picker returned.
+internal class DownloadJournal(private val root: File) {
+    companion object {
+        private val active = mutableSetOf<File>()
+    }
+
+    fun start(source: String, destination: String): File = synchronized(active) {
+        val marker = File.createTempFile("save-", ".pending", root)
+        try {
+            marker.outputStream().use {
+                it.write(downloadDetails(source, destination).encodeToByteArray())
+                it.fd.sync()
+            }
+            active.add(marker)
+            marker
+        } catch (e: Exception) {
+            marker.delete()
+            throw e
+        }
+    }
+
+    fun finish(marker: File) = synchronized(active) {
+        marker.delete()
+        active.remove(marker)
+    }
+
+    fun interrupted(): Map<File, String> = synchronized(active) {
+        root.listFiles { f -> f.name.startsWith("save-") && f.extension == "pending" && f !in active }
+            .orEmpty().associateWith { it.readText() }
+    }
+}
+
+internal fun downloadDetails(source: String, destination: String) = "手机目标：$destination\n通行证来源：$source"
+
 internal class DeviceDownloads(private val state: SavedStateHandle) : ViewModel() {
     var saving by mutableStateOf(false)
         private set
@@ -74,7 +109,20 @@ internal class DeviceDownloads(private val state: SavedStateHandle) : ViewModel(
         }
     }
 
-    fun finish(open: (() -> OutputStream)?) {
+    suspend fun recover(journal: DownloadJournal) {
+        val interrupted = withContext(Dispatchers.IO) { journal.interrupted() }
+        if (interrupted.isEmpty()) return
+        failure = FileFailure("保存下载文件", interrupted.values.joinToString("\n"),
+            "上次保存中断，请核实手机目标或重新下载")
+        if (state.get<String>("source")?.let { src ->
+                interrupted.values.any { it.endsWith("通行证来源：$src") }
+            } == true) discard()
+        withContext(Dispatchers.IO) { interrupted.keys.forEach(journal::finish) }
+    }
+
+    fun finish(open: (() -> OutputStream)?) = finish(null, "", open)
+
+    fun finish(journal: DownloadJournal?, destination: String, open: (() -> OutputStream)?) {
         val file = state.remove<File>("file") ?: return
         val size = state.remove<Long>("size") ?: -1L
         val source = state.remove<String>("source").orEmpty()
@@ -87,13 +135,21 @@ internal class DeviceDownloads(private val state: SavedStateHandle) : ViewModel(
         status.value = "正在保存…"
         viewModelScope.launch {
             try {
-                saveDownload(file, size, open)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val marker = journal?.start(source, destination)
+                    try {
+                        saveDownload(file, size, open)
+                    } finally {
+                        if (marker != null) journal.finish(marker)
+                    }
+                }
                 status.value = "已下载 $size B"
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 status.value = ""
-                this@DeviceDownloads.failure = FileFailure("保存下载文件", source,
+                file.delete()
+                this@DeviceDownloads.failure = FileFailure("保存下载文件", downloadDetails(source, destination),
                     "保存失败，目标文件可能不完整：${failure.message.orEmpty()}")
             } finally {
                 saving = false

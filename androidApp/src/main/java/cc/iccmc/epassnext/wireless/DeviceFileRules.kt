@@ -43,11 +43,12 @@ internal fun uploadPathError(path: String): String? {
 private fun WirelessFiles.hasEntry(parent: String, name: String, writing: Boolean, onPage: () -> Unit): Boolean {
     val candidate = if (writing) DeviceNameIndex().apply { add(name) } else null
     var cursor = 0L
+    val seen = mutableSetOf<String>()
     var conflict: String? = null
     do {
         val page = listPage(parent, cursor)
         onPage()
-        for (other in page.names) {
+        for (other in page.accept(seen)) {
             if (other == name) return true
             if (conflict == null && candidate?.conflict(other) != null) conflict = other
         }
@@ -95,7 +96,7 @@ internal class CheckedUpload(val upload: DeviceUpload, val digest: ByteArray?)
 
 private const val TARGET_CHANGED = "上传目标已变化，请刷新后重新确认"
 
-internal fun WirelessFiles.beginDeviceUpload(path: String): DeviceUpload {
+internal fun WirelessFiles.beginDeviceUpload(path: String, reservedUpload: (WirelessFiles.Upload) -> Unit = {}): DeviceUpload {
     uploadPathError(path)?.let { throw IllegalArgumentException(it) }
     // Bind the inode (or absence) and mount in the first device request.
     // A slower directory scan or transport change must not retarget this upload.
@@ -110,6 +111,7 @@ internal fun WirelessFiles.beginDeviceUpload(path: String): DeviceUpload {
         throw IllegalStateException("无法绑定上传目标，请检查连接和 BMC、文件服务版本。${e.message.orEmpty()}", e)
     }
     try {
+        reservedUpload(reserved)
         val original = checkDeviceTarget(path, onPage = keepUploadAlive(reserved.temporary, TimeSource.Monotonic))
         check(original == reserved.original) { TARGET_CHANGED }
         return DeviceUpload(reserved, original)
@@ -132,7 +134,7 @@ internal fun WirelessFiles.refreshUpload(temporary: String) {
 private fun WirelessFiles.keepUploadAlive(temporary: String, clock: TimeSource): () -> Unit {
     var touched = clock.markNow()
     return {
-        if (touched.elapsedNow() >= 60.seconds) {
+        if (touched.elapsedNow() >= 45.seconds) {
             refreshUpload(temporary)
             touched = clock.markNow()
         }
@@ -168,7 +170,7 @@ internal fun WirelessFiles.recheckUploadTarget(target: CheckedUpload, clock: Tim
 
 internal fun WirelessFiles.uploadDeviceFile(
     target: CheckedUpload, size: Long, verifier: WirelessFiles = this,
-    source: (Long, Int) -> ByteArray, progress: (Long, Long) -> Unit,
+    source: (Long, Int) -> ByteArray, stopRenewal: () -> Unit = {}, progress: (Long, Long) -> Unit,
 ) {
     val handle = target.upload.handle
     try {
@@ -186,13 +188,16 @@ internal fun WirelessFiles.uploadDeviceFile(
             }
             if (local.digest().contentEquals(target.digest)) {
                 verifier.recheckUploadTarget(target)
+                stopRenewal()
                 return
             }
         }
         writeAtomicFrom(handle, size, source, beforeRename = {
             verifier.recheckUploadTarget(target)
+            stopRenewal()
         }, progress = progress)
     } catch (e: WirelessFiles.FileError) {
+        if (e.errno == 2L) throw IllegalStateException("上传临时文件已失效，请重新上传", e)
         if (e.errno == 116L || e.errno == 17L) throw IllegalStateException(TARGET_CHANGED, e)
         if (e.errno == 117L) throw IllegalStateException(
             "目标再次发生冲突，原文件已保留在挂载点 .epass-upload/save-${handle.temporary.substringAfterLast('-')}", e)
