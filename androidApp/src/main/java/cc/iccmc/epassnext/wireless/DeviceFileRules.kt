@@ -2,6 +2,7 @@ package cc.iccmc.epassnext.wireless
 
 import cc.iccmc.epassnext.manager.repository.DeviceNameIndex
 import cc.iccmc.epassnext.manager.repository.deviceNameError
+import java.security.MessageDigest
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -53,11 +54,10 @@ private fun WirelessFiles.hasEntry(parent: String, name: String, writing: Boolea
     return false
 }
 
-/** Returns true only for an exact, replaceable regular file. */
-internal fun WirelessFiles.checkDeviceTarget(path: String, folder: Boolean = false): Boolean =
-    checkDeviceTarget(path, folder) {}
-
-private fun WirelessFiles.checkDeviceTarget(path: String, folder: Boolean, onPage: () -> Unit): Boolean {
+/** Returns the status of an exact, replaceable regular file, or null for a new name. */
+internal fun WirelessFiles.checkDeviceTarget(
+    path: String, folder: Boolean = false, onPage: () -> Unit = {},
+): WirelessFiles.Stat? {
     val invalid = if (folder) devicePathError(path) else uploadPathError(path)
     require(invalid == null && path != "/") { invalid ?: "请选择目标名称" }
     var parent = "/"
@@ -73,12 +73,12 @@ private fun WirelessFiles.checkDeviceTarget(path: String, folder: Boolean, onPag
     } catch (e: WirelessFiles.FileError) {
         if (e.errno != 2L) throw e
         check(!exact) { "目录内容已变化，请刷新后重试" }
-        return false
+        return null
     }
     check(exact) { "「$name」指向已有条目的别名，请使用列表中的完整名称" }
     check(!folder) { "已存在同名文件或文件夹，请换个名称" }
     check(entry.regular) { "目标是目录、链接或特殊文件，无法覆盖" }
-    return true
+    return entry
 }
 
 internal fun WirelessFiles.createDeviceFolder(path: String) {
@@ -86,28 +86,101 @@ internal fun WirelessFiles.createDeviceFolder(path: String) {
     mkdir(path)
 }
 
-internal fun WirelessFiles.recheckUploadTarget(
-    path: String, replacing: Boolean, temporary: String, clock: TimeSource = TimeSource.Monotonic,
-) {
-    // epnfiles expires an idle upload after 120 s. Only stat our own staged file
-    // if scanning a large directory takes long enough to need a refresh.
+internal class DeviceUpload(val handle: WirelessFiles.Upload, val original: WirelessFiles.Stat?)
+
+internal class CheckedUpload(val upload: DeviceUpload, val digest: ByteArray?)
+
+private const val TARGET_CHANGED = "上传目标已变化，请刷新后重新确认"
+
+internal fun WirelessFiles.beginDeviceUpload(path: String): DeviceUpload {
+    uploadPathError(path)?.let { throw IllegalArgumentException(it) }
+    // On removable media pin the mount before checking the name. Continue with
+    // this same handle after caching the source and switching to Wi-Fi.
+    val reserved = if (path.startsWith("/sd/")) beginUpload(path) else null
+    try {
+        val original = if (reserved == null) checkDeviceTarget(path)
+            else checkDeviceTarget(path, onPage = keepUploadAlive(reserved.temporary, TimeSource.Monotonic))
+        return DeviceUpload(reserved ?: beginUpload(path), original)
+    } catch (failure: Exception) {
+        runCatching { reserved?.discard() }
+        throw failure
+    }
+}
+
+internal fun WirelessFiles.refreshUpload(temporary: String) {
+    val message = "上传临时文件已失效，请重新上传"
+    try {
+        check(stat(temporary).regular) { message }
+    } catch (e: WirelessFiles.FileError) {
+        if (e.errno != 2L) throw e
+        throw IllegalStateException(message, e)
+    }
+}
+
+private fun WirelessFiles.keepUploadAlive(temporary: String, clock: TimeSource): () -> Unit {
     var touched = clock.markNow()
-    val exists = checkDeviceTarget(path, folder = false) {
+    return {
         if (touched.elapsedNow() >= 60.seconds) {
-            check(stat(temporary).regular) { "上传临时文件已失效，请重新上传" }
+            refreshUpload(temporary)
             touched = clock.markNow()
         }
     }
-    check(exists == replacing) { "上传期间目标已变化，请刷新后重试" }
+}
+
+// EFS mtime has second resolution. Even an equal-length replacement can have
+// identical stat fields, so compare the entire contents without buffering them.
+private fun WirelessFiles.targetDigest(upload: DeviceUpload, touch: () -> Unit): ByteArray? {
+    val original = upload.original ?: return null
+    val digest = MessageDigest.getInstance("SHA-256")
+    readTo(upload.handle.path, original.size) {
+        digest.update(it)
+        touch()
+    }
+    check(stat(upload.handle.path) == original) { TARGET_CHANGED }
+    return digest.digest()
+}
+
+internal fun WirelessFiles.confirmDeviceUpload(upload: DeviceUpload): CheckedUpload {
+    val touch = keepUploadAlive(upload.handle.temporary, TimeSource.Monotonic)
+    // Hotspot approval can separate the first stat from the start of this read.
+    if (upload.original != null) check(stat(upload.handle.path) == upload.original) { TARGET_CHANGED }
+    return CheckedUpload(upload, targetDigest(upload, touch))
+}
+
+internal fun WirelessFiles.recheckUploadTarget(target: CheckedUpload, clock: TimeSource = TimeSource.Monotonic) {
+    val upload = target.upload
+    val touch = keepUploadAlive(upload.handle.temporary, clock)
+    check(checkDeviceTarget(upload.handle.path, onPage = touch) == upload.original) { TARGET_CHANGED }
+    check(target.digest.contentEquals(targetDigest(upload, touch))) { TARGET_CHANGED }
 }
 
 internal fun WirelessFiles.uploadDeviceFile(
-    path: String, size: Long, replacing: Boolean,
+    target: CheckedUpload, size: Long, verifier: WirelessFiles = this,
     source: (Long, Int) -> ByteArray, progress: (Long, Long) -> Unit,
 ) {
-    uploadPathError(path)?.let { throw IllegalArgumentException(it) }
-    require(size in 0..MAX_DEVICE_FILE_BYTES) { "单个文件不能超过 4 GiB 减 1 字节" }
-    writeAtomicFrom(path, size, source, beforeRename = {
-        recheckUploadTarget(path, replacing, it)
-    }, progress = progress)
+    val handle = target.upload.handle
+    try {
+        require(size in 0..MAX_DEVICE_FILE_BYTES) { "单个文件不能超过 4 GiB 减 1 字节" }
+        // A retry after a lost connection must not replace an already matching file.
+        if (target.upload.original?.size == size) {
+            val touch = keepUploadAlive(handle.temporary, TimeSource.Monotonic)
+            val local = MessageDigest.getInstance("SHA-256")
+            var offset = 0L
+            while (offset < size) {
+                val count = minOf(65536L, size - offset).toInt()
+                local.update(source(offset, count).also { check(it.size == count) })
+                offset += count
+                touch()
+            }
+            if (local.digest().contentEquals(target.digest)) {
+                verifier.recheckUploadTarget(target)
+                return
+            }
+        }
+        writeAtomicFrom(handle, size, source, beforeRename = {
+            verifier.recheckUploadTarget(target)
+        }, progress = progress)
+    } finally {
+        runCatching { handle.discard() }
+    }
 }

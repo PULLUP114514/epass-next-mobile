@@ -1,7 +1,7 @@
 package cc.iccmc.epassnext.wireless
 
 import cc.iccmc.epassnext.operators.OperatorQuery
-
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
 
 /** Next EFS1 over an authenticated /v1/files request. */
@@ -198,7 +198,7 @@ class WirelessFiles(
         call(7, path, count = newName.size, data = newName)
     }
 
-    data class Stat(val size: Long, val mode: Int) {
+    data class Stat(val size: Long, val mode: Int, val modifiedSeconds: Long = 0) {
         val directory get() = mode and 0xf000 == 0x4000
         val regular get() = mode and 0xf000 == 0x8000
     }
@@ -206,7 +206,7 @@ class WirelessFiles(
     fun stat(path: String): Stat {
         val stat = call(1, path).data
         check(stat.size == 20) { "文件状态长度错误" }
-        return Stat(stat.le(0, 8), stat.le(16, 4).toInt())
+        return Stat(stat.le(0, 8), stat.le(16, 4).toInt(), stat.le(8, 8))
     }
 
     fun isDirectory(path: String) = stat(path).directory
@@ -291,23 +291,94 @@ class WirelessFiles(
     fun writeAtomicFrom(path: String, size: Long, source: (Long, Int) -> ByteArray,
                         beforeRename: (temporary: String) -> Unit, progress: (Long, Long) -> Unit) {
         require(size >= 0)
+        writeAtomicFrom(beginUpload(path), size, source, beforeRename, progress)
+    }
+
+    /** The server pins the parent directory and mount for this exclusive upload.
+     *  Its owner may switch transports to the same peer, but must never recreate it. */
+    class Upload internal constructor(val path: String, val temporary: String, private val rollback: () -> Unit) {
+        internal var pending = true
+        fun discard() {
+            if (!pending) return
+            pending = false
+            rollback()
+        }
+    }
+
+    fun beginUpload(path: String): Upload {
         require(path.substringAfterLast('/').let { it.isNotEmpty() && it != "." && it != ".." }) { "请选择目标文件" }
         require(fitsAtomicPath(path)) { "设备文件路径太长" }
         val temporary = path.substringBeforeLast('/') + TEMP_PREFIX + Random.nextLong().toULong().toString(16)
-        val block = MAX_PATH_BYTES - temporary.encodeToByteArray().size
-        val window = if (size > block) batch?.invoke() else null
         // A failed exclusive create does not give us ownership of this path.
         call(11, temporary, send = uploadControl?.create ?: exchange)
+        return Upload(path, temporary) { call(6, temporary, send = uploadControl?.discard ?: exchange) }
+    }
+
+    fun writeAtomicFrom(upload: Upload, size: Long, source: (Long, Int) -> ByteArray,
+                        beforeRename: (temporary: String) -> Unit, progress: (Long, Long) -> Unit) {
+        check(upload.pending) { "上传已结束" }
+        val temporary = upload.temporary
         try {
+            require(size >= 0)
+            val block = MAX_PATH_BYTES - temporary.encodeToByteArray().size
+            val window = if (size > block) batch?.invoke() else null
             writeContents(temporary, size, window?.frameSize ?: 1948, window?.count ?: 1,
                 window?.exchange ?: { _, _ -> error("没有批量传输通道") },
                 source, progress, verifyReadback = true)
             beforeRename(temporary)
-            rename(temporary, path)
-        } catch (failure: Exception) {
-            runCatching { call(6, temporary, send = uploadControl?.discard ?: exchange) }
-            throw failure
+            // A cancelled request can still commit on the device. From here on
+            // the temporary name is unsafe to remove without a definite rejection.
+            upload.pending = false
+            try {
+                rename(temporary, upload.path)
+            } catch (e: FileError) {
+                upload.pending = e.errno != 2L
+                throw e // Matched EFS rejection, not a lost reply.
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                resolveRename(upload, size, source, e)
+            }
+        } finally {
+            runCatching { upload.discard() }
         }
+    }
+
+    class UploadUnconfirmed(cause: Throwable) :
+        IllegalStateException("上传结果待确认，请核对目标文件后再重试", cause)
+
+    private fun resolveRename(upload: Upload, size: Long, source: (Long, Int) -> ByteArray, failure: Exception) {
+        try {
+            val staged = try { stat(upload.temporary) } catch (e: FileError) {
+                if (e.errno != 2L) throw e
+                null
+            }
+            // Check the full contents even when the name and length still match.
+            val path = if (staged == null) upload.path else upload.temporary
+            val entry = staged ?: stat(path)
+            check(entry.regular && entry.size == size)
+            var offset = 0L
+            readTo(path, size) { bytes ->
+                check(bytes.contentEquals(source(offset, bytes.size)))
+                offset += bytes.size
+            }
+            if (staged != null) {
+                // epnfiles keeps the logical staging name out of the directory.
+                // REMOVE on a visible name could unlink an unrelated regular file.
+                val parent = path.substringBeforeLast('/').ifEmpty { "/" }
+                val name = path.substringAfterLast('/')
+                check(list(parent).none { it.equals(name, ignoreCase = true) })
+            }
+            check(offset == size && stat(path) == entry)
+            if (staged == null) return
+            upload.pending = true
+            upload.discard()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw UploadUnconfirmed(failure).also { it.addSuppressed(e) }
+        }
+        throw failure
     }
 }
 

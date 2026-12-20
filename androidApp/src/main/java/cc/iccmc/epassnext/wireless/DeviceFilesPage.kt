@@ -14,6 +14,9 @@ import cc.iccmc.epassnext.manager.ui.FileOperationError
 import java.io.File
 import java.io.RandomAccessFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
@@ -65,6 +68,10 @@ internal fun needsFileWifi(size: Long): Boolean {
 
 private suspend fun <T> transferFile(context: Context, peer: JSONObject, size: Long, action: (WirelessFiles) -> T): T {
     if (!needsFileWifi(size)) return withBleFiles(peer, action)
+    return withWifiFiles(context, peer) { action(it) }
+}
+
+private suspend fun <T> withWifiFiles(context: Context, peer: JSONObject, action: suspend (WirelessFiles) -> T): T {
     check(NextWireless.identity === peer) { "设备已切换" }
     return NextWireless.withManagementWifi(context) { http ->
         withContext(Dispatchers.IO) {
@@ -72,6 +79,81 @@ private suspend fun <T> transferFile(context: Context, peer: JSONObject, size: L
                 check(NextWireless.identity === peer && http.available) { "设备连接已改变" }
             })
         }
+    }
+}
+
+private suspend fun uploadDocument(
+    context: Context, peer: JSONObject, uri: Uri, path: String, progress: (String, Float?) -> Unit,
+) = withContext(Dispatchers.IO) {
+    var handle: WirelessFiles.Upload? = null
+    var cache: File? = null
+    try {
+        val target = withBleFiles(peer) { files ->
+            // The return from withBleFiles can itself be cancelled.
+            files.beginDeviceUpload(path).also { handle = it.handle }
+        }
+        // A document provider or the system's hotspot prompt can take longer
+        // than the server's 120 s lease. Stop polling before writing or renaming.
+        val keepAlive = launch {
+            while (true) {
+                delay(45_000)
+                withBleFiles(peer) { it.refreshUpload(target.handle.temporary) }
+            }
+        }
+        suspend fun send(wifi: WirelessFiles?) {
+            val checked = wifi?.confirmDeviceUpload(target) ?: withBleFiles(peer) { it.confirmDeviceUpload(target) }
+            progress("正在准备文件…", null)
+            val temp = File.createTempFile("upload-", ".tmp", context.cacheDir).also { cache = it }
+            val size = requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+                temp.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var count = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        count += n
+                        require(count <= MAX_DEVICE_FILE_BYTES) { "单个文件不能超过 4 GiB 减 1 字节" }
+                        output.write(buffer, 0, n)
+                    }
+                    count
+                }
+            }
+            val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
+            progress("正在通过 $link 上传…", null)
+            val owner = currentCoroutineContext()
+            fun write(files: WirelessFiles) {
+                RandomAccessFile(temp, "r").use { source ->
+                    files.uploadDeviceFile(checked, size, wifi ?: files, { offset, count ->
+                        owner.ensureActive()
+                        source.seek(offset)
+                        ByteArray(count).also { source.readFully(it) }
+                    }) { done, total ->
+                        progress(if (done == total) "正在回读校验…" else "$link · 已上传 $done / $total B",
+                            fileTransferFraction(done, total))
+                    }
+                }
+            }
+            if (needsFileWifi(size) && wifi == null) {
+                withWifiFiles(context, peer) {
+                    keepAlive.cancelAndJoin()
+                    write(it)
+                }
+            } else {
+                keepAlive.cancelAndJoin()
+                if (wifi != null && needsFileWifi(size)) write(wifi) else withBleFiles(peer, ::write)
+            }
+        }
+        try {
+            // Reuse a large original's Wi-Fi connection for both content checks.
+            if (needsFileWifi(target.original?.size ?: 0L)) withWifiFiles(context, peer) { send(it) }
+            else send(null)
+        } finally {
+            keepAlive.cancel()
+        }
+    } finally {
+        cache?.delete()
+        runCatching { handle?.discard() }
     }
 }
 
@@ -226,57 +308,30 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                     OutlinedTextField(destination, { destination = it }, label = { Text("设备目标路径") },
                         singleLine = true, enabled = !transferring, isError = message != null)
                     if (message != null) FileOperationError("上传文件", fileDetails, message)
-                    Text(if (transferring) "正在核对设备目录…" else "仅在名称完全相同且回读校验通过后替换文件。")
+                    Text(if (transferring) "正在核对设备目录和原文件内容…" else "仅在名称完全相同且回读校验通过后替换文件。")
                 }
             },
             dismissButton = { TextButton(enabled = !transferring, onClick = { upload = null }) { Text("取消") } },
             confirmButton = { TextButton(enabled = invalid == null && !busy, onClick = {
                 conflict = null
                 transfer("上传文件", fileDetails) {
-                    val replacing = try {
-                        withBleFiles(peer) { it.checkDeviceTarget(target) }
-                    } catch (e: CancellationException) {
-                        throw e
+                    try {
+                        uploadDocument(context, peer, uri, target) { message, value ->
+                            upload = null
+                            status = message
+                            fraction = value
+                        }
+                    } catch (e: WirelessFiles.UploadUnconfirmed) {
+                        return@transfer "${e.message}\n$target"
                     } catch (e: Exception) {
-                        conflict = e.message ?: "无法核对上传目标"
+                        currentCoroutineContext().ensureActive()
+                        val failure = if (e is TimeoutCancellationException) IllegalStateException("连接设备超时，请重新连接", e) else e
+                        if (upload == null || failure is CancellationException) throw failure
+                        conflict = failure.message ?: "无法核对上传目标"
                         return@transfer ""
                     }
-                    upload = null
-                    status = "正在准备文件…"
-                    val temp = File.createTempFile("upload-", ".tmp", context.cacheDir)
-                    try {
-                        val size = withContext(Dispatchers.IO) {
-                            requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
-                                temp.outputStream().use { output ->
-                                    val buffer = ByteArray(64 * 1024)
-                                    var count = 0L
-                                    while (true) {
-                                        val n = input.read(buffer)
-                                        if (n < 0) break
-                                        count += n
-                                        require(count <= MAX_DEVICE_FILE_BYTES) { "单个文件不能超过 4 GiB 减 1 字节" }
-                                        output.write(buffer, 0, n)
-                                    }
-                                    count
-                                }
-                            }
-                        }
-                        val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
-                        status = "正在通过 $link 上传…"
-                        transferFile(context, peer, size) { files ->
-                            RandomAccessFile(temp, "r").use { source ->
-                                files.uploadDeviceFile(target, size, replacing, { offset, count ->
-                                    source.seek(offset)
-                                    ByteArray(count).also { source.readFully(it) }
-                                }) { done, total ->
-                                    fraction = fileTransferFraction(done, total)
-                                    status = if (done == total) "正在回读校验…" else "$link · 已上传 $done / $total B"
-                                }
-                            }
-                        }
-                        retry++
-                        "已上传并校验 $target"
-                    } finally { temp.delete() }
+                    retry++
+                    "已上传并校验 $target"
                 }
             }) { Text("确认上传") } })
     }

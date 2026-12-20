@@ -101,8 +101,8 @@ class DeviceFileRulesTest {
         for (root in listOf("/sd", "/root")) {
             val device = Device(root)
             val f = device.files
-            assertTrue(f.checkDeviceTarget("$root/Case.txt"))
-            assertFalse(f.checkDeviceTarget("$root/new"))
+            assertTrue(f.checkDeviceTarget("$root/Case.txt")!!.regular)
+            assertNull(f.checkDeviceTarget("$root/new"))
             for (name in listOf("case.txt","PHOTOA~1.TXT","AB12CD~1.TXT","images","IMAGES/file","absent/file")) {
                 assertThrows(IllegalStateException::class.java) { f.checkDeviceTarget("$root/$name") }
                 assertThrows(IllegalStateException::class.java) { f.createDeviceFolder("$root/$name") }
@@ -116,32 +116,39 @@ class DeviceFileRulesTest {
     @Test fun rechecksBeforeRenameAndRollsBackWhenTargetAppeared() {
         val device = Device("/sd")
         val path = "/sd/test"
-        val replacing = device.files.checkDeviceTarget(path)
+        fun prepare() = device.files.run { confirmDeviceUpload(beginDeviceUpload(path)) }
+        val target = prepare()
+        assertEquals(11, device.ops.first()) // Pin the removable volume before the first listing.
         device.entries.add("test")
         assertThrows(IllegalStateException::class.java) {
-            device.files.uploadDeviceFile(path, 0, replacing, { _, _ -> error("empty") }) { _, _ -> }
+            device.files.uploadDeviceFile(target, 0, source = { _, _ -> error("empty") }) { _, _ -> }
         }
         assertEquals(listOf(11,6), device.ops.filter { it != 1 && it != 4 })
-        device.files.uploadDeviceFile(path, 0, true, { _, _ -> error("empty") }) { _, _ -> }
+        device.files.uploadDeviceFile(prepare(), 0, source = { _, _ -> error("empty") }) { _, _ -> }
+        assertEquals(6, device.ops.last()) // Identical empty file, no second commit.
+        device.entries.remove("test")
+        device.files.uploadDeviceFile(prepare(), 0, source = { _, _ -> error("empty") }) { _, _ -> }
         assertEquals(7, device.ops.last())
+        val oversized = prepare()
         device.ops.clear()
         assertThrows(IllegalArgumentException::class.java) {
-            device.files.uploadDeviceFile(path, 1L shl 32, true, { _, _ -> error("large") }) { _, _ -> }
+            device.files.uploadDeviceFile(oversized, 1L shl 32, source = { _, _ -> error("large") }) { _, _ -> }
         }
-        assertTrue(device.ops.isEmpty())
+        assertEquals(listOf(6), device.ops)
     }
 
     @Test fun slowDirectoryRecheckKeepsOnlyTheActiveUploadAlive() {
         val device = Device("/sd")
         val clock = TestTimeSource()
-        val temporary = "/sd/.epass-upload-123"
+        val target = device.files.run { confirmDeviceUpload(beginDeviceUpload("/sd/test")) }
+        val temporary = target.upload.handle.temporary
         device.entries.add(temporary.substringAfterLast('/'))
-        device.files.recheckUploadTarget("/sd/test", false, temporary, clock)
+        device.files.recheckUploadTarget(target, clock)
         assertFalse(temporary in device.statPaths)
         device.onList = { clock += 30.seconds }
         repeat(2) {
             device.statPaths.clear()
-            device.files.recheckUploadTarget("/sd/test", false, temporary, clock)
+            device.files.recheckUploadTarget(target, clock)
             assertEquals(3, device.statPaths.count { it == temporary })
         }
     }
