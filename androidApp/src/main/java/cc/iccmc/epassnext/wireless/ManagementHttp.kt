@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.Inet4Address
@@ -71,7 +72,10 @@ internal suspend fun probeCapabilities(
             val denied = !systemDefault && generateSequence<Throwable>(e) { it.cause }.any {
                 (it is ErrnoException && it.errno == OsConstants.EPERM) || it.message?.contains("EPERM") == true
             }
-            if (!denied && !interruptedResponse(e)) throw e
+            // A new local route can precede the AP's HTTP listener. Only
+            // the initial GET is safe here, never the subsequent operation.
+            val starting = !systemDefault && e is ConnectException && attempt == 0
+            if (!starting && !denied && !interruptedResponse(e)) throw e
             if (attempt == 3) {
                 if (denied) throw IOException("Android 拒绝将管理连接绑定到设备 Wi-Fi。请检查 VPN 的局域网访问设置或网络管理策略（EPERM）。", e)
                 throw e
@@ -162,9 +166,9 @@ internal suspend fun routeToDevice(context: Context, mode: String, ssid: String,
         override fun onLost(network: Network) {
             if (candidate != network) return
             lost.complete(Unit)
-            selected.completeExceptionally(IOException("设备热点连接已断开"))
+            selected.completeExceptionally(HotspotUnavailable("设备热点连接已断开"))
         }
-        override fun onUnavailable() { selected.completeExceptionally(IOException("未能加入 ePass 热点")) }
+        override fun onUnavailable() { selected.completeExceptionally(HotspotUnavailable("未能加入 ePass 热点")) }
     }
     cm.requestNetwork(request, callback, 90000)
     val release = { runCatching { cm.unregisterNetworkCallback(callback) }; Unit }

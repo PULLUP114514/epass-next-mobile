@@ -20,6 +20,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlinx.coroutines.*
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.SocketException
@@ -212,9 +213,40 @@ internal suspend fun provenSystemRoute(context: Context, origin: String, token: 
     } finally { if (!keep) route.close() }
 }
 
+internal class HotspotUnavailable(message: String) : IOException(message)
+
+// Releasing WifiNetworkSpecifier is asynchronous. Give Android a chance to
+// detach the old network before the same SSID returns with a fresh password.
+internal suspend fun settlePreviousHotspot(ageMs: Long?, wait: suspend (Long) -> Unit = { delay(it) }): Boolean {
+    if (ageMs == null || ageMs !in 0L..10_000L) return false
+    if (ageMs < 2_500L) wait(2_500L - ageMs)
+    return true
+}
+
+internal suspend fun <T> joinBoundHotspot(
+    recentStop: Boolean, checkPeer: () -> Unit,
+    settle: suspend () -> Unit = { delay(2_000) }, handshake: suspend () -> T,
+): T {
+    currentCoroutineContext().ensureActive()
+    checkPeer()
+    try {
+        return handshake()
+    } catch (e: IOException) {
+        if (!recentStop || (e !is HotspotUnavailable && e !is ConnectException) || socketBindingDenied(e)) throw e
+    }
+    // The failed route and its callback have already been released. Reacquire
+    // it once, while the same BLE peer owns this AP. Never replay a lease user.
+    currentCoroutineContext().ensureActive()
+    checkPeer()
+    settle()
+    currentCoroutineContext().ensureActive()
+    checkPeer()
+    return handshake()
+}
+
 internal suspend fun <T> joinDeviceHotspot(
     context: Context, ssid: String, password: String, ip: String, origin: String, token: String,
-    checkPeer: () -> Unit, confirmManagement: suspend (WifiRoute) -> T,
+    checkPeer: () -> Unit, recentStop: Boolean = false, confirmManagement: suspend (WifiRoute) -> T,
 ): T {
     suspend fun prompt(block: suspend HotspotAccess.() -> Unit) = withContext(Dispatchers.Main.immediate) {
         checkPeer()
@@ -227,13 +259,17 @@ internal suspend fun <T> joinDeviceHotspot(
         ?: provenSystemRoute(context, origin, token, checkPeer)
     suspend fun confirm(route: WifiRoute): T = try {
         checkPeer()
-        check(!route.lost.isCompleted) { "热点验证期间网络已改变" }
+        if (route.lost.isCompleted) throw HotspotUnavailable("热点验证期间网络已改变")
         confirmManagement(route)
     } catch (e: Throwable) { route.close(); throw e }
     if (vpn) proveCurrentRoute()?.let { return confirm(it) }
     // 无互联网的已保存网络会被 Android 停用，优先显式请求本次操作使用的本地 Wi-Fi。
     return probeHotspotRoutes(false, Build.VERSION.SDK_INT >= 30, checkPeer,
-        boundProbe = { confirm(routeToDevice(context, "ap", ssid, password, ip)) },
+        boundProbe = {
+            joinBoundHotspot(recentStop, checkPeer) {
+                confirm(routeToDevice(context, "ap", ssid, password, ip))
+            }
+        },
         provenSystemProbe = {
             val route = proveCurrentRoute() ?: run {
                 prompt { joinSystem(ssid, password) }

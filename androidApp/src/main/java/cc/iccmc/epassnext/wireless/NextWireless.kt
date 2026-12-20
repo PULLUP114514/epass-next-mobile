@@ -93,6 +93,7 @@ object NextWireless {
     private var openingPeer: NextBle? = null
     private data class Radio(val peer: NextBle, val id: String, val mode: String = "ap", val bound: Boolean = false, var token: String? = null)
     private var ownedRadio: Radio? = null
+    private var lastHotspotStop: Long? = null
     private val unfinishedStops = mutableMapOf<String, Pair<String, String>>()
     private var castJob: Job? = null
     private var castPeer: NextBle? = null
@@ -100,6 +101,7 @@ object NextWireless {
     private val leases = HotspotLeases<NextBle, ManagementHttp>({ it.available }, { ble === it && identity != null }) { peer, http ->
         if (current === http) clearWifi() else http.close()
         stopOperationHotspot(peer)
+        lastHotspotStop = SystemClock.elapsedRealtime()
     }
     private var hotspotOwner: NextBle? = null
     var current by mutableStateOf<ManagementHttp?>(null)
@@ -343,6 +345,8 @@ object NextWireless {
             return withContext(NonCancellable) { selected.command(value) }
         }
         try {
+            val recentStop = settlePreviousHotspot(lastHotspotStop?.let { SystemClock.elapsedRealtime() - it })
+            checkDevice()
             var info: JSONObject
             if (bound) {
                 // 该命令在同一 BLE 上认领已就绪热点，已有会话继续沿用原令牌。
@@ -377,7 +381,7 @@ object NextWireless {
             val ip = info.getString("ip")
             check(origin.host == ip && info.getString("mode") == "ap") { "设备返回的热点地址不一致" }
             return joinDeviceHotspot(context, info.getString("ssid"), info.getString("ap_password"),
-                ip, origin.toString(), token, ::checkDevice) { route ->
+                ip, origin.toString(), token, ::checkDevice, recentStop) { route ->
                 checkDevice()
                 attach(origin.toString(), token, route, info.getString("ssid"), selected)
             }
@@ -469,7 +473,7 @@ object NextWireless {
         })
         if (system) systemProbe()
         else if (info.getString("mode") == "ap") joinDeviceHotspot(context, info.getString("ssid"),
-            info.getString("ap_password"), ip, origin.toString(), token, ::checkPeer, ::confirm)
+            info.getString("ap_password"), ip, origin.toString(), token, ::checkPeer, confirmManagement = ::confirm)
         else probeHotspotRoutes(false, true, ::checkPeer,
             { confirm(routeToDevice(context, "sta", "", "", ip)) }, ::systemProbe)
     }
