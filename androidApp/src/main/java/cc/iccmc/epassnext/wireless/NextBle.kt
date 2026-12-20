@@ -15,6 +15,15 @@ import kotlinx.coroutines.selects.select
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+internal class DiagnosticInbox {
+    private val dropped = AtomicLong()
+    val packets = Channel<Pair<Boolean, ByteArray>>(256, BufferOverflow.DROP_OLDEST) {
+        dropped.incrementAndGet()
+    }
+    val lost get() = dropped.get()
+}
 
 private val serviceId = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
 private val controlId = UUID.fromString("6e400004-b5a3-f393-e0a9-e50e24dcca9e")
@@ -296,7 +305,7 @@ internal class NextBle(private val onDisconnect: (NextBle) -> Unit) {
     suspend fun readFiles(request: ByteArray) = link().readFiles(request)
     suspend fun otaStatus() = link().otaStatus()
     suspend fun sendOtaFrame(frame: ByteArray) = link().sendOtaFrame(frame)
-    suspend fun monitor(consume: (Boolean, ByteArray) -> Unit) = link().monitor(consume)
+    suspend fun monitor(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) = link().monitor(onLoss, consume)
     suspend fun monitorUart(ready: () -> Unit, onOverrun: (Long) -> Unit, consume: (ByteArray) -> Unit) =
         link().monitorUart(ready, onOverrun, consume)
     suspend fun writeUart(data: ByteArray) = link().writeUart(data)
@@ -466,7 +475,7 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
                     clientName = clientName, address = address,
                     exchange = ::exchangeAuth, awaitStatus = ::awaitStatus,
                 )
-                bondStore.put(rec)
+                withContext(Dispatchers.IO) { bondStore.put(rec) }
                 cipher = c
                 return
             }
@@ -474,7 +483,8 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
             if (bond != null) {
                 try {
                     cipher = BleHandshake.resume(info, bond, ::exchangeAuth)
-                    bondStore.put(bond.copy(alias = info.alias, defaultName = info.defaultName, lastAddress = address))
+                    val updated = bond.copy(alias = info.alias, defaultName = info.defaultName, lastAddress = address)
+                    withContext(Dispatchers.IO) { bondStore.put(updated) }
                     return
                 } catch (e: BleAuthException) {
                     if (e.code == BleAuthErr.UNKNOWN_BOND) {
@@ -495,7 +505,7 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
                     onNcCode = onNcCode, onRescueWait = onRescueWait,
                 )
             }
-            bondStore.put(rec)
+            withContext(Dispatchers.IO) { bondStore.put(rec) }
             cipher = c
         } finally {
             runCatching { subscribe(authId, false) }
@@ -636,10 +646,11 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
         try { return block() } finally { subscriptions.unlock() }
     }
 
-    suspend fun monitor(consume: (Boolean, ByteArray) -> Unit) = ownSubscriptions { monitorLocked(consume) }
+    suspend fun monitor(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) = ownSubscriptions { monitorLocked(onLoss, consume) }
 
-    private suspend fun monitorLocked(consume: (Boolean, ByteArray) -> Unit) = mutex.withLock {
-        val inbox = Channel<Pair<Boolean, ByteArray>>(256, BufferOverflow.DROP_OLDEST)
+    private suspend fun monitorLocked(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) = mutex.withLock {
+        val queue = DiagnosticInbox()
+        val inbox = queue.packets
         diagnostics = inbox
         val enabled = mutableListOf<UUID>()
         try {
@@ -658,6 +669,7 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
                 add(inbox.receive())
                 delay(90)
                 for (i in 0 until 64) add(inbox.tryReceive().getOrNull() ?: break)
+                onLoss(queue.lost)
                 if (bmc.size() > 0) consume(true, bmc.toByteArray())
                 if (uart.size() > 0) consume(false, uart.toByteArray())
             }

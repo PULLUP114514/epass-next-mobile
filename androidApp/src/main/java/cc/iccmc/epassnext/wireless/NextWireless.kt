@@ -157,7 +157,7 @@ object NextWireless {
         peer.command(if (trimmed.isEmpty()) "ble-name-set" else "ble-name-set $trimmed")
         deviceAlias = trimmed.ifBlank { peer.hello?.defaultName ?: id }
         val store = AndroidKeyStoreBleBondStore(context.applicationContext)
-        store.get(id)?.let { store.put(it.copy(alias = trimmed)) }
+        withContext(Dispatchers.IO) { store.get(id)?.let { store.put(it.copy(alias = trimmed)) } }
         if (trimmed.isEmpty()) "已恢复默认蓝牙名称" else "蓝牙别名已更新为「$trimmed」"
     }
 
@@ -496,9 +496,9 @@ object NextWireless {
         return MaterialCapacity.parse(id, reply)
     }
 
-    internal suspend fun monitorDiagnostics(consume: (Boolean, ByteArray) -> Unit) {
+    internal suspend fun monitorDiagnostics(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) {
         check(!busy) { "请等待当前设备操作结束" }
-        requireNotNull(ble) { "蓝牙未连接" }.monitor(consume)
+        requireNotNull(ble) { "蓝牙未连接" }.monitor(onLoss, consume)
     }
 
     internal suspend fun readBleFileFrame(peer: JSONObject, request: ByteArray): ByteArray {

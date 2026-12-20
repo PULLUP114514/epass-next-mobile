@@ -142,13 +142,23 @@ internal class InMemoryBleBondStore : BleBondStore {
     @Synchronized override fun clear() { map.clear() }
 }
 
+internal fun commitBond(write: () -> Boolean, restore: () -> Unit) {
+    try {
+        check(write())
+    } catch (e: Exception) {
+        // SharedPreferences updates its memory map even when the disk write fails.
+        runCatching { restore() }
+        throw IllegalStateException("手机未能保存蓝牙绑定，通行证可能已配对。请检查存储空间后重新配对", e)
+    }
+}
+
 internal class AndroidKeyStoreBleBondStore(context: Context) : BleBondStore {
     private val prefs = context.applicationContext.getSharedPreferences("epass_ble_bonds_v1", Context.MODE_PRIVATE)
     private val keyAlias = "epass_ble_bonds_master_v1"
 
     fun knownDevices(): List<BleBondRecord> = prefs.all.keys
         .filter { it.startsWith("bond_") }
-        .mapNotNull { get(it.removePrefix("bond_")) }
+        .mapNotNull { runCatching { get(it.removePrefix("bond_")) }.getOrNull() }
 
     private fun masterKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -186,7 +196,7 @@ internal class AndroidKeyStoreBleBondStore(context: Context) : BleBondStore {
                 defaultName = obj.optString("default_name", ""),
                 lastAddress = obj.optString("last_address", ""),
             )
-        }.getOrNull()
+        }.getOrElse { throw IllegalStateException("手机上的蓝牙绑定无法读取，请解锁手机后重试或重新配对", it) }
     }
 
     @Synchronized
@@ -204,7 +214,12 @@ internal class AndroidKeyStoreBleBondStore(context: Context) : BleBondStore {
         val packed = ByteArray(iv.size + ct.size)
         iv.copyInto(packed, 0)
         ct.copyInto(packed, iv.size)
-        prefs.edit().putString("bond_${record.deviceId.lowercase()}", Base64.getEncoder().encodeToString(packed)).apply()
+        val key = "bond_${record.deviceId.lowercase()}"
+        val old = prefs.getString(key, null)
+        commitBond(
+            { prefs.edit().putString(key, Base64.getEncoder().encodeToString(packed)).commit() },
+            { prefs.edit().putString(key, old).commit() },
+        )
     }
 
     @Synchronized

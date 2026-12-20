@@ -15,6 +15,8 @@ import cc.iccmc.epassnext.manager.ui.theme.EPass管理器Theme
 import cc.iccmc.epassnext.wireless.BootCaptureService
 import kotlinx.coroutines.flow.MutableStateFlow
 
+internal fun shouldDispatchLaunch(restored: Boolean, fromHistory: Boolean) = !restored && !fromHistory
+
 class MainActivity : ComponentActivity() {
     internal val managerUpdates by viewModels<ManagerUpdateModel>()
     private val hotspot = cc.iccmc.epassnext.wireless.HotspotAccess(this)
@@ -27,7 +29,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         cc.iccmc.epassnext.wireless.HotspotAccess.current = hotspot
-        handleViewIntent(intent)
+        // Android may restore the original launch Intent even after its local copy was consumed.
+        if (shouldDispatchLaunch(savedInstanceState != null,
+                intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0)) {
+            handleViewIntent(intent)
+        }
         enableEdgeToEdge()
         setContent {
             EPass管理器Theme {
@@ -83,6 +89,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (intent.action == Intent.ACTION_VIEW) {
+            intent.action = null
+            intent.data = null
             pendingZipImport.value = uri
         }
     }

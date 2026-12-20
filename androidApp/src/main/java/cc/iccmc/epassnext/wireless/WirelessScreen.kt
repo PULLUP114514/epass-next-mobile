@@ -183,13 +183,14 @@ fun WirelessToolPage(tool: String, back: () -> Unit) {
 }
 @Composable
 internal fun DiagnosticsDialog(close: () -> Unit) {
+    var lost by remember { mutableStateOf(0L) }
     var showBmc by remember { mutableStateOf(true) }
     var bmc by remember { mutableStateOf(byteArrayOf()) }
     var uart by remember { mutableStateOf(byteArrayOf()) }
     var error by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
         try {
-            NextWireless.monitorDiagnostics { isBmc, packet ->
+            NextWireless.monitorDiagnostics({ lost = it }) { isBmc, packet ->
                 val old = if (isBmc) bmc else uart
                 val joined = old + packet
                 val tail = if (joined.size <= 8192) joined else joined.copyOfRange(joined.size - 8192, joined.size)
@@ -210,6 +211,7 @@ internal fun DiagnosticsDialog(close: () -> Unit) {
                     FilterChip(showBmc, { showBmc = true }, { Text("BMC 日志") })
                     FilterChip(!showBmc, { showBmc = false }, { Text("APP 串口") })
                 }
+                if (lost > 0) Text("蓝牙诊断队列已溢出，丢失 $lost 个通知，日志不完整")
                 if (error.isNotEmpty()) Text(error)
                 SelectionContainer {
                     Text(if (data.isEmpty()) "等待设备输出…" else data.decodeToString(),

@@ -27,6 +27,10 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
 
+internal fun requireHotspotOwner(current: Boolean, closing: Boolean) {
+    if (!current || closing) throw CancellationException("管理器页面已关闭，请重新连接热点")
+}
+
 internal class HotspotAccess(private val activity: ComponentActivity) {
     private var permission: CompletableDeferred<Boolean>? = null
     private var approval: CompletableDeferred<Boolean>? = null
@@ -39,7 +43,10 @@ internal class HotspotAccess(private val activity: ComponentActivity) {
             listOf(Settings.ADD_WIFI_RESULT_SUCCESS, Settings.ADD_WIFI_RESULT_ALREADY_EXISTS))
     }
 
+    private fun checkOwner() = requireHotspotOwner(current === this, activity.isFinishing || activity.isDestroyed)
+
     suspend fun requestPermission() {
+        checkOwner()
         val name = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
         if (activity.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED) return
         val answer = CompletableDeferred<Boolean>()
@@ -51,6 +58,7 @@ internal class HotspotAccess(private val activity: ComponentActivity) {
     }
 
     suspend fun joinSystem(ssid: String, password: String) {
+        checkOwner()
         check(Build.VERSION.SDK_INT >= 30)
         val suggestion = WifiNetworkSuggestion.Builder().setSsid(ssid).setWpa2Passphrase(password).build()
         val intent = Intent(Settings.ACTION_WIFI_ADD_NETWORKS).putParcelableArrayListExtra(
@@ -208,8 +216,11 @@ internal suspend fun <T> joinDeviceHotspot(
     context: Context, ssid: String, password: String, ip: String, origin: String, token: String,
     checkPeer: () -> Unit, confirmManagement: suspend (WifiRoute) -> T,
 ): T {
-    val prompt = requireNotNull(HotspotAccess.current) { "请返回管理器连接设备热点" }
-    prompt.requestPermission()
+    suspend fun prompt(block: suspend HotspotAccess.() -> Unit) = withContext(Dispatchers.Main.immediate) {
+        checkPeer()
+        requireNotNull(HotspotAccess.current) { "请返回管理器连接设备热点" }.block()
+    }
+    prompt { requestPermission() }
     val cm = context.getSystemService(ConnectivityManager::class.java)
     val vpn = cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
     suspend fun proveCurrentRoute() = provenLocalHotspot(cm, ip, origin, token, checkPeer)
@@ -225,7 +236,7 @@ internal suspend fun <T> joinDeviceHotspot(
         boundProbe = { confirm(routeToDevice(context, "ap", ssid, password, ip)) },
         provenSystemProbe = {
             val route = proveCurrentRoute() ?: run {
-                prompt.joinSystem(ssid, password)
+                prompt { joinSystem(ssid, password) }
                 withTimeoutOrNull(45000) {
                     var candidate = proveCurrentRoute()
                     while (candidate == null) { delay(450); candidate = proveCurrentRoute() }

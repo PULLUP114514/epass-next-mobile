@@ -80,8 +80,8 @@ internal object BootCapture {
             }
         }
         try {
-            val log = withContext(Dispatchers.IO) { BootDiagnosticFile.create(context, session.id) }
-            output = log
+            val log = createCaptureOutput({ BootDiagnosticFile.create(context, session.id) }) { output = it }
+            currentCoroutineContext().ensureActive()
             session.ble.captureBoot(
                 onChunk = { isBmc, bytes ->
                     log.append(isBmc, bytes)
@@ -118,6 +118,11 @@ internal object BootCapture {
         }
     }
 }
+
+// Register ownership on the creating dispatcher. Cancellation can discard a
+// withContext result before the caller has a chance to store it for finally.
+internal suspend fun <T> createCaptureOutput(create: () -> T, own: (T) -> Unit): T =
+    withContext(Dispatchers.IO) { create().also(own) }
 
 class BootCaptureService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
