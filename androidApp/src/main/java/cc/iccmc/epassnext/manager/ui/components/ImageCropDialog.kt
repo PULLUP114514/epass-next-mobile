@@ -1,5 +1,9 @@
 package cc.iccmc.epassnext.manager.ui.components
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -14,21 +18,27 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import android.net.Uri
-import androidx.compose.foundation.Canvas
 import cc.iccmc.epassnext.manager.image.ImageCropper
 import cc.iccmc.epassnext.manager.model.MaterialCropCalculator
 import cc.iccmc.epassnext.manager.model.MaterialResolution
+import cc.iccmc.epassnext.manager.ui.FileOperationError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private data class FitRect(val left: Float, val top: Float, val width: Float, val height: Float)
+
+internal suspend fun selectedImageName(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.toString()
+}
 
 private fun fitRect(cw: Float, ch: Float, iw: Int, ih: Int): FitRect {
     if (iw <= 0 || ih <= 0 || cw <= 0f || ch <= 0f) return FitRect(0f, 0f, cw, ch)
@@ -137,10 +147,13 @@ fun ImageCropDialog(
                             .padding(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "无法加载图片：${result.exceptionOrNull()?.message ?: "未知错误"}",
-                            textAlign = TextAlign.Center,
-                            color = MaterialTheme.colorScheme.error,
+                        val name by produceState(sourceUri.toString(), sourceUri) {
+                            value = selectedImageName(context, sourceUri)
+                        }
+                        FileOperationError(
+                            operation = "加载裁剪图片",
+                            path = name,
+                            reason = result.exceptionOrNull()?.message ?: "无法加载图片",
                         )
                     }
 

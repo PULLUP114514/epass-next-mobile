@@ -10,6 +10,17 @@ class WirelessFiles(
     private val uploadControl: UploadControl?,
     private val exchange: (ByteArray) -> ByteArray,
 ) {
+    companion object {
+        const val MAX_PATH_BYTES = 1948 - 32
+        private const val TEMP_PREFIX = "/.epass-upload-"
+        private const val TOKEN_LENGTH = 16
+
+        // Both names travel in one rename frame. Reserve the full random suffix.
+        fun fitsAtomicPath(path: String): Boolean =
+            path.substringBeforeLast('/').encodeToByteArray().size + TEMP_PREFIX.length +
+                TOKEN_LENGTH + path.encodeToByteArray().size <= MAX_PATH_BYTES
+    }
+
     constructor(batch: (() -> Batch)?, exchange: (ByteArray) -> ByteArray) : this(batch, null, exchange)
     constructor(exchange: (ByteArray) -> ByteArray) : this(null, exchange)
 
@@ -274,12 +285,16 @@ class WirelessFiles(
         }, progress)
     }
 
-    fun writeAtomicFrom(path: String, size: Long, source: (Long, Int) -> ByteArray, progress: (Long, Long) -> Unit) {
+    fun writeAtomicFrom(path: String, size: Long, source: (Long, Int) -> ByteArray, progress: (Long, Long) -> Unit) =
+        writeAtomicFrom(path, size, source, {}, progress)
+
+    fun writeAtomicFrom(path: String, size: Long, source: (Long, Int) -> ByteArray,
+                        beforeRename: (temporary: String) -> Unit, progress: (Long, Long) -> Unit) {
         require(size >= 0)
         require(path.substringAfterLast('/').let { it.isNotEmpty() && it != "." && it != ".." }) { "请选择目标文件" }
-        val temporary = path.substringBeforeLast('/') + "/.epass-upload-" + Random.nextLong().toULong().toString(16)
-        val block = 1916 - temporary.encodeToByteArray().size
-        require(block > 0 && temporary.encodeToByteArray().size + path.encodeToByteArray().size <= 1916) { "设备文件路径太长" }
+        require(fitsAtomicPath(path)) { "设备文件路径太长" }
+        val temporary = path.substringBeforeLast('/') + TEMP_PREFIX + Random.nextLong().toULong().toString(16)
+        val block = MAX_PATH_BYTES - temporary.encodeToByteArray().size
         val window = if (size > block) batch?.invoke() else null
         // A failed exclusive create does not give us ownership of this path.
         call(11, temporary, send = uploadControl?.create ?: exchange)
@@ -287,6 +302,7 @@ class WirelessFiles(
             writeContents(temporary, size, window?.frameSize ?: 1948, window?.count ?: 1,
                 window?.exchange ?: { _, _ -> error("没有批量传输通道") },
                 source, progress, verifyReadback = true)
+            beforeRename(temporary)
             rename(temporary, path)
         } catch (failure: Exception) {
             runCatching { call(6, temporary, send = uploadControl?.discard ?: exchange) }

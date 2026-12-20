@@ -4,6 +4,7 @@ import cc.iccmc.epassnext.manager.model.MaterialStorage
 import cc.iccmc.epassnext.manager.model.RemoteMaterialInfo
 import cc.iccmc.epassnext.manager.repository.LibraryDevice
 import cc.iccmc.epassnext.manager.repository.safeRelativePath
+import cc.iccmc.epassnext.wireless.WirelessFiles
 import cc.iccmc.epassnext.wireless.interruptedResponse
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -87,19 +88,35 @@ internal class OperatorPackages(private val device: LibraryDevice) {
         }
     }
 
+    private inline fun <T> creating(path: String, create: () -> T): T = try {
+        create()
+    } catch (e: WirelessFiles.FileError) {
+        if (e.errno != 17L) throw e // EEXIST，实际分配的 VFAT 短名由板端决定。
+        throw IllegalStateException("素材路径「$path」已存在，请检查同名文件、目录或 8.3 短名冲突", e)
+    }
+
     suspend fun stage(batch: String, storage: MaterialStorage, payload: MaterialPayload,
-                      checkTarget: suspend () -> Unit, progress: (String, Long, Long, Boolean) -> Unit) {
+                      checkTarget: suspend () -> Unit, onEntry: (String) -> Unit = {},
+                      progress: (String, Long, Long, Boolean) -> Unit) {
         payload.requireCurrent()
+        payload.requireUploadable(batch, onEntry)
+        onEntry("")
         checkTarget()
-        val prepared = command(request("prepare", "batch" to batch, "storage" to storage.protocolName, "uuid" to payload.uuid))
-        val base = "/${storage.assetsBasePath}/.epass-operators-$batch"
+        val prepared = creating(payload.uuid) {
+            command(request("prepare", "batch" to batch, "storage" to storage.protocolName, "uuid" to payload.uuid))
+        }
+        val base = operatorStageBase(storage, batch)
         val data = prepared.getString("stage")
         val manifest = prepared.getString("manifest")
         check(data == "$base/data" && manifest == "$base/manifest.json") { "板端暂存路径不匹配" }
-        payload.directories.forEach { device.mkdir("$data/$it", false, storage.protocolName) }
+        payload.directories.forEach { dir ->
+            onEntry(dir)
+            creating(dir) { device.mkdir("$data/$dir", false, storage.protocolName) }
+        }
         var sent = 0L
         val entries = JSONArray()
         for (item in payload.files) {
+            onEntry(item.path)
             payload.requireCurrent(item)
             val hash = MessageDigest.getInstance("SHA-256")
             item.file.inputStream().use { input ->
@@ -112,23 +129,29 @@ internal class OperatorPackages(private val device: LibraryDevice) {
                 }
             }
             entries.put(JSONObject().put("path", item.path).put("size", item.bytes).put("sha256", hex(hash.digest())))
-            device.uploadStagedFile(item.file, "$data/${item.path}", storage.protocolName) { n, _ ->
-                progress(item.path, sent + n, payload.bytes, true)
+            creating(item.path) {
+                device.uploadStagedFile(item.file, "$data/${item.path}", storage.protocolName) { n, _ ->
+                    progress(item.path, sent + n, payload.bytes, true)
+                }
             }
             sent += item.bytes
         }
+        onEntry("manifest.json")
         val encoded = JSONObject().put("files", entries).toString().encodeToByteArray()
         check(encoded.size <= MAX_MANIFEST) { "素材文件清单超过设备上限" }
         device.uploadBytes(encoded, manifest, desireStorage = storage.protocolName)
+        onEntry("")
         payload.requireCurrent()
         checkTarget()
         job(request("commit", "batch" to batch))
     }
 
-    suspend fun download(item: RemoteMaterialInfo, directory: File, progress: (String, Long, Long, Boolean) -> Unit) {
+    suspend fun download(item: RemoteMaterialInfo, directory: File, onPath: (String) -> Unit = {},
+                         progress: (String, Long, Long, Boolean) -> Unit) {
         val result = job(request("export", "storage" to item.storage.protocolName, "dirName" to item.dirName))
         val path = result.getString("manifest")
         val digest = EXPORT.matchEntire(path)?.groupValues?.get(1) ?: error("板端整包清单路径无效")
+        onPath(path)
         val size = device.stat(path).size
         require(size in 1..MAX_MANIFEST.toLong()) { "板端整包清单大小无效" }
         val bytes = device.downloadFileBytes(path)
@@ -140,12 +163,13 @@ internal class OperatorPackages(private val device: LibraryDevice) {
         val base = "/" + item.storage.materialDirPath(item.dirName)
         var received = 0L
         for (entry in entries) {
+            val remote = "$base/${entry.path}"
+            onPath(remote)
             val target = File(directory, entry.path)
             val parent = requireNotNull(target.parentFile)
             check(parent.isDirectory || parent.mkdirs()) { "创建本地素材目录失败" }
             val hash = MessageDigest.getInstance("SHA-256")
             var count = 0L
-            val remote = "$base/${entry.path}"
             check(device.stat(remote).size == entry.size) { "设备素材已变更，请重新下载" }
             target.outputStream().buffered().use { out ->
                 device.readPackageFile(remote, entry.size) { chunk ->
@@ -159,7 +183,9 @@ internal class OperatorPackages(private val device: LibraryDevice) {
             check(count == entry.size && hex(hash.digest()) == entry.sha256) { "素材内容校验失败：${entry.path}" }
             received += count
         }
+        onPath("$base/epconfig.json")
         require(EpConfig.parse(File(directory, "epconfig.json").readText()).uuid == item.uuid) { "下载的素材标识不匹配" }
+        onPath(base)
     }
 
     internal data class Entry(val path: String, val size: Long, val sha256: String)
@@ -180,7 +206,7 @@ internal class OperatorPackages(private val device: LibraryDevice) {
                     else -> error("整包清单文件大小无效")
                 }
                 val hash = row.getString("sha256")
-                require(safeRelativePath(path) && paths.add(path) && size >= 0 && HASH.matches(hash)) { "整包清单项目无效" }
+                require(safeRelativePath(path) && paths.add(path) && size >= 0 && HASH.matches(hash)) { "整包清单项目无效：$path" }
                 Entry(path, size, hash)
             }
             require("epconfig.json" in paths) { "整包缺少 epconfig.json" }

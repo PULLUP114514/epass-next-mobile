@@ -136,6 +136,66 @@ class OperatorPackagesTest {
         assertEquals(listOf("begin", "keep", "end"), dev.actions)
     }
 
+    @Test fun directStagingRejectsInvalidLegacyPathsOnBothDisksBeforeContactingTheBoard() = runBlocking {
+        val dir = Files.createTempDirectory("operator-legacy").toFile()
+        try {
+            File(dir, "epconfig.json").writeText("""{"version":2,"uuid":"unit"}""")
+            File(dir, "bad:name").writeText("legacy")
+            val payload = MaterialPayload("unit", snapshotEntries(dir))
+            val dev = Device()
+            for (storage in MaterialStorage.entries) {
+                val failure = runCatching {
+                    OperatorPackages(dev).stage(operatorRequestId(), storage, payload, { fail("不应访问目标盘") }) { _, _, _, _ -> }
+                }.exceptionOrNull()
+                assertTrue(failure is IllegalArgumentException)
+                assertTrue(failure?.message.orEmpty().contains("bad:name"))
+            }
+            assertTrue(dev.actions.isEmpty())
+            assertTrue(dev.files.isEmpty())
+            // 保留旧包读取和备份能力，下载清单仍只按本地安全相对路径检查。
+            val rows = JSONArray()
+            for (file in payload.files) {
+                payload.requireCurrent(file)
+                rows.put(JSONObject().put("path", file.path).put("size", file.bytes).put("sha256", sha(file.file.readBytes())))
+            }
+            val manifest = JSONObject().put("files", rows).toString().encodeToByteArray()
+            assertEquals(payload.files.map { it.path }, OperatorPackages.parseManifest(manifest).map { it.path })
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun boardNameCollisionsIdentifyFailedDirectoryOrFileAndOtherErrorsArePreserved() = runBlocking {
+        val dir = Files.createTempDirectory("operator-conflict").toFile()
+        try {
+            File(dir, "epconfig.json").writeText("{}")
+            File(dir, "folder").mkdir()
+            File(dir, "folder/photo.png").writeText("image")
+            val payload = MaterialPayload("unit", snapshotEntries(dir))
+            val id = operatorRequestId()
+            val base = "/sd/assets/.epass-operators-$id"
+            val dev = Device()
+            dev.onRequest = { JSONObject().put("stage", "$base/data").put("manifest", "$base/manifest.json") }
+            for ((entry, errno) in listOf("folder" to 17L, "folder/photo.png" to 17L, "folder" to 28L)) {
+                val error = WirelessFiles.FileError(errno)
+                val device = object : LibraryDevice by dev {
+                    override suspend fun mkdir(path: String, parents: Boolean, desireStorage: String?) {
+                        if (path == "$base/data/$entry") throw error
+                    }
+                    override suspend fun uploadStagedFile(file: File, path: String, storage: String, progress: (Long, Long) -> Unit) {
+                        if (path == "$base/data/$entry") throw error
+                    }
+                }
+                val failure = runCatching {
+                    OperatorPackages(device).stage(id, MaterialStorage.SD, payload, {}) { _, _, _, _ -> }
+                }.exceptionOrNull()
+                if (errno == 17L) {
+                    assertTrue(failure?.message.orEmpty().contains(entry))
+                    assertSame(error, failure?.cause)
+                } else assertSame(error, failure)
+            }
+            assertTrue(dev.commits.isEmpty())
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun uploadUsesServerStagingAndVerifiableManifestWithIdempotentCommit() = runBlocking {
         val dir = Files.createTempDirectory("operator-src").toFile()
         try {

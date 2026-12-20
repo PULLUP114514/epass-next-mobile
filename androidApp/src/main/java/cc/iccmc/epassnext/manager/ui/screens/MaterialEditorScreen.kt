@@ -3,6 +3,7 @@ package cc.iccmc.epassnext.manager.ui.screens
 import android.graphics.Bitmap
 import cc.iccmc.epassnext.manager.ui.components.ColorPickerDialog
 import cc.iccmc.epassnext.manager.ui.components.FloatingError
+import cc.iccmc.epassnext.manager.ui.components.FloatingFileError
 import cc.iccmc.epassnext.manager.ui.components.colorToHex
 import android.graphics.BitmapFactory
 import android.graphics.Paint
@@ -175,7 +176,11 @@ fun MaterialEditorScreen(
     }
 
     Scaffold(
-        snackbarHost = { FloatingError(state.error, viewModel::clearError) },
+        snackbarHost = {
+            val error = state.error
+            if (error == null) FloatingError(state.notice, viewModel::clearError)
+            else FloatingFileError(error.operation, error.path, error.reason, viewModel::clearError)
+        },
         topBar = {
             TopAppBar(
                 title = { Text("新建素材") },

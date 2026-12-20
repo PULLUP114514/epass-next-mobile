@@ -28,6 +28,7 @@ import cc.iccmc.epassnext.manager.model.MaterialInfo
 import cc.iccmc.epassnext.manager.model.MaterialStorage
 import cc.iccmc.epassnext.manager.model.RemoteLoadProgress
 import cc.iccmc.epassnext.manager.model.RemoteMaterialInfo
+import cc.iccmc.epassnext.manager.ui.FileOperationError
 import cc.iccmc.epassnext.manager.ui.components.*
 import cc.iccmc.epassnext.manager.viewmodel.MaterialsViewModel
 
@@ -120,7 +121,9 @@ fun MaterialsScreen(
         }
     }
     Scaffold(
-        snackbarHost = { FloatingError(error, viewModel::clearError) },
+        snackbarHost = {
+            error?.let { FloatingFileError(it.operation, it.path, it.reason, viewModel::clearError) }
+        },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             val actions: @Composable RowScope.() -> Unit = {
@@ -304,22 +307,24 @@ internal fun LocalMaterialList(
                 add(MaterialMenuItem("删除") { viewModel.deleteLocal(info.uuid) })
             }
 
-            MaterialCard(
-                info = info,
-                iconFile = viewModel.localIconFile(info),
-                menuItems = menuItems,
-                checked = if (batch.selecting) item != null else null,
-                interactionEnabled = !batch.selecting || batch.canEditSelection,
-                onClick = { if (batch.selecting) batch.select(info) else previewUuid = info.uuid },
-                onLongClick = { if (batch.selecting) batch.select(info) else batch.startSelection(info) },
-                badges = listOfNotNull(when {
-                    !batch.selecting || item == null -> null
-                    item.uploaded -> "已发送"
-                    item.error != null -> "失败 · ${item.error}"
-                    batch.currentItem?.uuid == info.uuid -> "传输中"
-                    else -> null
-                }),
-            )
+            Column {
+                MaterialCard(
+                    info = info,
+                    iconFile = viewModel.localIconFile(info),
+                    menuItems = menuItems,
+                    checked = if (batch.selecting) item != null else null,
+                    interactionEnabled = !batch.selecting || batch.canEditSelection,
+                    onClick = { if (batch.selecting) batch.select(info) else previewUuid = info.uuid },
+                    onLongClick = { if (batch.selecting) batch.select(info) else batch.startSelection(info) },
+                    badges = listOfNotNull(when {
+                        !batch.selecting || item == null -> null
+                        item.uploaded -> "已发送"
+                        batch.currentItem?.uuid == info.uuid -> "传输中"
+                        else -> null
+                    }),
+                )
+                if (batch.selecting) item?.error?.let { FileOperationError(it.operation, it.path, it.reason) }
+            }
         }
     }
 }

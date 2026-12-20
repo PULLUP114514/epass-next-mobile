@@ -9,7 +9,8 @@ import android.provider.OpenableColumns
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
-import cc.iccmc.epassnext.manager.repository.safeName
+import cc.iccmc.epassnext.manager.ui.FileFailure
+import cc.iccmc.epassnext.manager.ui.FileOperationError
 import java.io.File
 import java.io.RandomAccessFile
 import kotlinx.coroutines.Dispatchers
@@ -89,25 +90,11 @@ fun DeviceFilesPage() {
             Text("文件管理", style = MaterialTheme.typography.headlineSmall)
             ConnectDevice("通过蓝牙连接通行证后即可浏览文件。")
             if (downloads.status.value.isNotEmpty()) Text(downloads.status.value)
+            downloads.failure?.let { FileOperationError(it.operation, it.path, it.reason) }
         }
         return
     }
     key(peer) { FilesBrowser(peer, downloads) { exporter.launch(it) } }
-}
-
-internal fun validDevicePath(value: String) = value == "/" ||
-    (value.startsWith("/") && value.drop(1).split('/').all(::safeName))
-
-internal fun deviceChildPath(parent: String, name: String) = parent.trimEnd('/') + "/" + name
-
-internal fun folderNameError(parent: String, name: String): String? = when {
-    name.isBlank() -> "请输入文件夹名称"
-    name == "." || name == ".." -> "不能使用「.」或「..」作为文件夹名称"
-    !safeName(name) || name.any { it.isISOControl() } -> "名称不能包含斜杠、反斜杠或控制字符"
-    name.length > 255 -> "文件夹名称过长"
-    // EFS1 单帧 1948 字节，扣除 32 字节头部。
-    deviceChildPath(parent, name).encodeToByteArray().size > 1916 -> "设备路径过长"
-    else -> null
 }
 
 @Composable
@@ -129,10 +116,19 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
     var transferring by remember { mutableStateOf(false) }
     var fraction by remember { mutableStateOf<Float?>(null) }
     val busy = loading || transferring || downloads.saving || NextWireless.busy
-    var error by remember(path, retry, cursor) { mutableStateOf("") }
+    // Directory prefetch advances the cursor even while the user is reading an error.
+    var error by remember(path, retry) { mutableStateOf<FileFailure?>(null) }
     var status by downloads.status
-    DisposableEffect(path) { onDispose { if (!downloads.saving) status = "" } }
+    DisposableEffect(path) {
+        onDispose {
+            if (!downloads.saving) {
+                status = ""
+                downloads.failure = null
+            }
+        }
+    }
     var upload by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var uploadName by rememberSaveable { mutableStateOf("") }
     var destination by rememberSaveable { mutableStateOf("") }
     var jump by rememberSaveable { mutableStateOf<String?>(null) }
     var newFolder by rememberSaveable(path) { mutableStateOf(false) }
@@ -140,34 +136,43 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
     if (newFolder && stat?.directory == true) {
         NewFolderDialog(path, busy, onDismiss = { newFolder = false }) { target ->
             status = ""
-            error = ""
-            withBleFiles(peer) { it.mkdir(target) }
+            error = null
+            downloads.failure = null
+            withBleFiles(peer) { it.createDeviceFolder(target) }
             status = "已创建文件夹 $target"
             retry++
         }
     }
     jump?.let { input ->
         val target = input.trimEnd('/').ifEmpty { "/" }
+        val pathError = devicePathError(target)
         AlertDialog(onDismissRequest = { jump = null }, title = { Text("打开设备路径") },
             text = {
-                OutlinedTextField(input, { jump = it }, label = { Text("文件或目录的绝对路径") },
-                    singleLine = true, isError = !validDevicePath(target))
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(input, { jump = it }, label = { Text("文件或目录的绝对路径") },
+                        singleLine = true, isError = pathError != null)
+                    if (pathError != null) FileOperationError("打开设备路径", input, pathError)
+                }
             },
             dismissButton = { TextButton(onClick = { jump = null }) { Text("取消") } },
-            confirmButton = { TextButton(enabled = input.isNotEmpty() && validDevicePath(target), onClick = {
+            confirmButton = { TextButton(enabled = input.isNotEmpty() && pathError == null, onClick = {
                 path = target
                 jump = null
             }) { Text("打开") } })
     }
-    fun transfer(action: suspend () -> String) {
+    fun transfer(operation: String, target: String, action: suspend () -> String) {
         if (transferring) return
         transferring = true
         status = ""
-        error = ""
+        error = null
+        downloads.failure = null
         scope.launch {
             try { status = action() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: "文件传输失败"; status = "" }
+            catch (e: Exception) {
+                error = FileFailure(operation, target, e.message ?: "文件传输失败")
+                status = ""
+            }
             finally {
                 fraction = null
                 transferring = false
@@ -175,19 +180,21 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
         }
     }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) transfer {
+        if (uri != null) transfer("选择上传文件", path) {
             val name = withContext(Dispatchers.IO) {
                 runCatching {
                     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                }.getOrNull()?.takeIf(::safeName)
+                }.getOrNull()
             }
-            destination = if (stat?.regular == true) path else deviceChildPath(path, name.orEmpty())
+            uploadName = name?.takeIf { it.isNotBlank() } ?: uri.toString()
+            val suggested = name?.takeUnless { '/' in it || '\u0000' in it }
+            destination = if (stat?.regular == true) path else deviceChildPath(path, suggested.orEmpty())
             upload = uri
             ""
         }
     }
-    fun download(source: String) = transfer {
+    fun download(source: String) = transfer("下载文件", source) {
         val size = withBleFiles(peer) { it.stat(source) }.also { require(it.regular) }.size
         val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
         status = "正在通过 $link 下载…"
@@ -202,38 +209,63 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                 }
             }
         }) { file ->
-            downloads.choose(file, size) { chooseDestination(source.substringAfterLast('/')) }
+            downloads.choose(file, size, source) { chooseDestination(source.substringAfterLast('/')) }
         }
         ""
     }
     upload?.let { uri ->
         val target = destination
-        val valid = target != "/" && validDevicePath(target)
-        AlertDialog(onDismissRequest = { upload = null }, title = { Text("上传文件") },
+        val fileDetails = if (target.substringAfterLast('/') == uploadName) target
+            else "设备目标：$target\n来源文件：$uploadName"
+        var conflict by remember(target) { mutableStateOf<String?>(null) }
+        val invalid = uploadPathError(target)
+        val message = invalid ?: conflict
+        AlertDialog(onDismissRequest = { if (!transferring) upload = null }, title = { Text("上传文件") },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     OutlinedTextField(destination, { destination = it }, label = { Text("设备目标路径") },
-                        singleLine = true, isError = !valid)
-                    Text("同名文件将在回读校验通过后被替换。")
+                        singleLine = true, enabled = !transferring, isError = message != null)
+                    if (message != null) FileOperationError("上传文件", fileDetails, message)
+                    Text(if (transferring) "正在核对设备目录…" else "仅在名称完全相同且回读校验通过后替换文件。")
                 }
             },
-            dismissButton = { TextButton(onClick = { upload = null }) { Text("取消") } },
-            confirmButton = { TextButton(enabled = valid && !busy, onClick = {
-                upload = null
-                transfer {
+            dismissButton = { TextButton(enabled = !transferring, onClick = { upload = null }) { Text("取消") } },
+            confirmButton = { TextButton(enabled = invalid == null && !busy, onClick = {
+                conflict = null
+                transfer("上传文件", fileDetails) {
+                    val replacing = try {
+                        withBleFiles(peer) { it.checkDeviceTarget(target) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        conflict = e.message ?: "无法核对上传目标"
+                        return@transfer ""
+                    }
+                    upload = null
                     status = "正在准备文件…"
                     val temp = File.createTempFile("upload-", ".tmp", context.cacheDir)
                     try {
                         val size = withContext(Dispatchers.IO) {
                             requireNotNull(context.contentResolver.openInputStream(uri)).use { input ->
-                                temp.outputStream().use { input.copyTo(it) }
+                                temp.outputStream().use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    var count = 0L
+                                    while (true) {
+                                        val n = input.read(buffer)
+                                        if (n < 0) break
+                                        count += n
+                                        require(count <= MAX_DEVICE_FILE_BYTES) { "单个文件不能超过 4 GiB 减 1 字节" }
+                                        output.write(buffer, 0, n)
+                                    }
+                                    count
+                                }
                             }
                         }
                         val link = if (needsFileWifi(size)) "Wi-Fi" else "蓝牙"
                         status = "正在通过 $link 上传…"
                         transferFile(context, peer, size) { files ->
                             RandomAccessFile(temp, "r").use { source ->
-                                files.writeAtomicFrom(target, size, { offset, count ->
+                                files.uploadDeviceFile(target, size, replacing, { offset, count ->
                                     source.seek(offset)
                                     ByteArray(count).also { source.readFully(it) }
                                 }) { done, total ->
@@ -270,7 +302,7 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                     if (hex == null) hex = bytes.contains(0) || '\uFFFD' in previewText
                     next = (offset + bytes.size).takeIf { bytes.size == 1536 && (meta.size == 0L || it < meta.size) }
                 }
-                else -> error = "此条目是符号链接或特殊文件。"
+                else -> error = FileFailure("打开文件", source, "此条目是符号链接或特殊文件。")
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { readError = e.localizedMessage ?: "读取失败" }
@@ -284,7 +316,10 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                 Icon(Icons.Default.CreateNewFolder, "新建文件夹")
             }
             IconButton(enabled = !busy && (stat?.regular == true || stat?.directory == true),
-                onClick = { importer.launch(arrayOf("*/*")) }) { Icon(Icons.Default.Upload, "上传") }
+                onClick = {
+                    try { importer.launch(arrayOf("*/*")) }
+                    catch (e: Exception) { error = FileFailure("选择上传文件", path, e.message ?: "无法打开文件选择器") }
+                }) { Icon(Icons.Default.Upload, "上传") }
             if (stat?.regular == true) IconButton(enabled = !busy, onClick = {
                 download(path)
             }) { Icon(Icons.Default.Download, "下载") }
@@ -296,14 +331,22 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
             LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
         } else if (loading || transferring || downloads.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
-        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+        (error ?: downloads.failure)?.let { FileOperationError(it.operation, it.path, it.reason) }
         if (readError.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(readError, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+            val operation = when {
+                stat?.directory == true -> "读取目录"
+                stat?.regular == true -> "预览文件（偏移 $cursor B）"
+                else -> "打开设备路径"
+            }
+            FileOperationError(operation, path, readError, Modifier.weight(1f))
             TextButton(enabled = !busy, onClick = { readAttempt++ }) { Text("重试") }
         }
         if (stat?.directory == true) key(path, retry) {
             DirectoryList(peer, path, names, next, busy || readError.isNotEmpty() || jump != null || upload != null || newFolder,
-                enabled = !transferring, onNext = { cursor = it }, onOpen = { path = it })
+                enabled = !transferring, onNext = { cursor = it }, onOpen = { target ->
+                    val reason = devicePathError(target)
+                    if (reason == null) path = target else error = FileFailure("打开设备路径", target, reason)
+                })
         } else if (stat?.regular == true) {
             if (stat!!.size in 1..8388608L && path.substringAfterLast('.').lowercase() in listOf("png", "jpg", "jpeg", "webp", "gif")) {
                 var preview by remember(path, retry) { mutableStateOf(false) }
@@ -323,16 +366,21 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                             requireNotNull(BitmapFactory.decodeByteArray(data, 0, data.size, bounds))
                         }
                     } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { error = e.localizedMessage ?: "读取图片失败"; preview = false }
+                    catch (e: Exception) {
+                        error = FileFailure("预览图片", path, e.localizedMessage ?: "读取图片失败")
+                        preview = false
+                    }
                 }
-                if (!preview) OutlinedButton(shape = MaterialTheme.shapes.small, enabled = !busy, onClick = { preview = true }) { Text("预览图片") }
+                if (!preview) OutlinedButton(shape = MaterialTheme.shapes.small, enabled = !busy,
+                    onClick = { error = null; preview = true }) { Text("预览图片") }
                 else image?.let { Image(it.asImageBitmap(), "文件图片预览", Modifier.fillMaxWidth().heightIn(max = 200.dp)) }
                     ?: LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             key(path, retry) {
-                FilePreview(bytes, previewText, stat!!.size, cursor, next, busy, hex == true,
+                FilePreview(path, bytes, previewText, stat!!.size, cursor, next, busy, hex == true,
                     onToggle = { hex = hex != true }, onSeek = {
                         if (cursor != it) {
+                            error = null
                             next = null
                             cursor = it
                         }
@@ -391,7 +439,7 @@ internal fun NewFolderDialog(
                     isError = message != null,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }))
-                if (message != null) Text(message, color = MaterialTheme.colorScheme.error)
+                if (message != null) FileOperationError("新建文件夹", deviceChildPath(parent, name), message)
                 if (creating) LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text("通过蓝牙在当前目录创建。", style = MaterialTheme.typography.bodySmall)
                 LaunchedEffect(Unit) { focus.requestFocus() }
@@ -513,7 +561,7 @@ internal fun hexRow(bytes: ByteArray, start: Int, columns: Int, offset: Long, di
 
 @Composable
 private fun FilePreview(
-    bytes: ByteArray, text: String, size: Long, offset: Long, next: Long?, busy: Boolean,
+    path: String, bytes: ByteArray, text: String, size: Long, offset: Long, next: Long?, busy: Boolean,
     hex: Boolean, onToggle: () -> Unit, onSeek: (Long) -> Unit
 ) {
     var jump by remember { mutableStateOf<String?>(null) }
@@ -521,8 +569,12 @@ private fun FilePreview(
         val target = parseFileOffset(input, size)
         AlertDialog(onDismissRequest = { jump = null }, title = { Text("跳转到偏移位置") },
             text = {
-                OutlinedTextField(input, { jump = it }, singleLine = true, isError = input.isNotEmpty() && target == null,
-                    label = { Text("字节偏移量") }, supportingText = { Text("输入十进制数或以 0x 开头的十六进制数") })
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(input, { jump = it }, singleLine = true, isError = input.isNotEmpty() && target == null,
+                        label = { Text("字节偏移量") }, supportingText = { Text("输入十进制数或以 0x 开头的十六进制数") })
+                    if (input.isNotEmpty() && target == null)
+                        FileOperationError("跳转到偏移位置", path, "「$input」无效，偏移范围为 0 至 ${size - 1} 字节")
+                }
             }, confirmButton = {
                 TextButton(enabled = target != null && !busy, onClick = {
                     target?.let(onSeek)

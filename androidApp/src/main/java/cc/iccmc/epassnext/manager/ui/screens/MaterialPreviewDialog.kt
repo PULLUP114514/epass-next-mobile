@@ -35,6 +35,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import cc.iccmc.epassnext.manager.image.StudioArtwork
 import cc.iccmc.epassnext.manager.model.MaterialInfo
+import cc.iccmc.epassnext.manager.ui.FileOperationError
 import cc.iccmc.epassnext.manager.ui.components.formatFileSize
 import cc.iccmc.epassnext.manager.viewmodel.MaterialsViewModel
 import java.io.File
@@ -145,17 +146,24 @@ internal fun MaterialPreviewDialog(
 @Composable
 private fun Preview(video: Uri?, autoPlay: Boolean, cover: @Composable () -> Unit) {
     var playing by remember { mutableStateOf(autoPlay && video != null) }
-    var failed by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     Box(Modifier.fillMaxWidth().height(400.dp).background(Color.Black),
         contentAlignment = Alignment.Center) {
         if (!playing || video == null) {
             cover()
-            if (video != null) FilledTonalButton(shape = MaterialTheme.shapes.small, onClick = { playing = true; failed = false },
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
-                Icon(Icons.Default.PlayArrow, null)
-                Text(if (failed) "重试播放" else "播放循环预览")
+            if (video != null) {
+                failure?.let { reason ->
+                    Surface(Modifier.align(Alignment.TopStart)) {
+                        FileOperationError("播放素材预览", if (video.scheme == "file") video.path.orEmpty() else video.toString(), reason)
+                    }
+                }
+                FilledTonalButton(shape = MaterialTheme.shapes.small, onClick = { playing = true; failure = null },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) {
+                    Icon(Icons.Default.PlayArrow, null)
+                    Text(if (failure != null) "重试播放" else "播放循环预览")
+                }
             }
         } else {
             val player = remember(video) {
@@ -164,7 +172,7 @@ private fun Preview(video: Uri?, autoPlay: Boolean, cover: @Composable () -> Uni
                     repeatMode = Player.REPEAT_MODE_ONE
                     addListener(object : Player.Listener {
                         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                            failed = true
+                            failure = error.localizedMessage ?: error.errorCodeName
                             playing = false
                         }
                     })

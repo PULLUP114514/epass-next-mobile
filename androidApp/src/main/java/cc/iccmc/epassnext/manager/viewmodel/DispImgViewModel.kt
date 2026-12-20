@@ -13,6 +13,8 @@ import cc.iccmc.epassnext.manager.image.ImageCropper
 import cc.iccmc.epassnext.manager.model.DispImgInfo
 import cc.iccmc.epassnext.manager.model.MaterialResolution
 import cc.iccmc.epassnext.manager.model.TransferProgress
+import cc.iccmc.epassnext.manager.ui.FileFailure
+import cc.iccmc.epassnext.manager.ui.components.selectedImageName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +32,7 @@ import java.util.Locale
 class DispImgViewModel(
     private val application: Application,
 ) : ViewModel() {
+    @Volatile
     private var store: RemoteDispImgStore? = null
     private var currentPeer: JSONObject? = null
     private var refreshGeneration = 0
@@ -46,14 +49,16 @@ class DispImgViewModel(
     private val _isRemoteAvailable = MutableStateFlow(false)
     val isRemoteAvailable: StateFlow<Boolean> = _isRemoteAvailable
 
-    private val _error = MutableStateFlow<String?>(null)
-    val error: StateFlow<String?> = _error
+    private val _error = MutableStateFlow<FileFailure?>(null)
+    val error: StateFlow<FileFailure?> = _error
 
     private val _activeTransfer = MutableStateFlow<TransferProgress?>(null)
     val activeTransfer: StateFlow<TransferProgress?> = _activeTransfer
 
-    private val _previewFile = MutableStateFlow<File?>(null)
-    val previewFile: StateFlow<File?> = _previewFile
+    data class Preview(val path: String, val file: File)
+
+    private val _preview = MutableStateFlow<Preview?>(null)
+    val preview: StateFlow<Preview?> = _preview
 
     fun setDevice(peer: JSONObject?) {
         if (peer === currentPeer) return
@@ -61,7 +66,7 @@ class DispImgViewModel(
         refreshGeneration++
         _error.value = null
         _activeTransfer.value = null
-        _previewFile.value = null
+        _preview.value = null
         _isRemoteAvailable.value = peer != null
         if (peer == null) {
             store = null
@@ -100,15 +105,15 @@ class DispImgViewModel(
             } catch (e: Exception) {
                 if (s !== store || gen != refreshGeneration) return@launch
                 Log.e(TAG, "Failed to list dispimg", e)
-                _error.value = "加载扩列图列表失败: ${e.message}"
+                _error.value = FileFailure("加载扩列图列表", "/dispimg", e.message ?: "无法读取目录")
             } finally {
                 if (s === store && gen == refreshGeneration) _isLoading.value = false
             }
         }
     }
 
-    suspend fun loadCardMeta(name: String): RemoteDispImgStore.CardMeta? {
-        _cardMeta.value[name]?.let { return it }
+    suspend fun loadCardMeta(name: String): FileFailure? {
+        if (name in _cardMeta.value) return null
         val s = store ?: return null
         val gen = refreshGeneration
         return try {
@@ -119,13 +124,19 @@ class DispImgViewModel(
                     list.map { if (it.name == name) it.copy(sizeBytes = meta.sizeBytes) else it }
                 }
             }
-            meta
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Failed to load thumbnail/stat for $name", e)
-            null
+            if (s === store && gen == refreshGeneration) {
+                FileFailure("读取扩列图缩略图", "/dispimg/$name", e.message ?: "无法加载缩略图")
+            } else null
         }
+    }
+
+    fun onPickerError(e: Exception) {
+        _error.value = FileFailure("选择扩列图", "", e.message ?: "无法打开图片选择器")
     }
 
     /**
@@ -143,12 +154,13 @@ class DispImgViewModel(
         fitFullImage: Boolean = false,
     ) {
         val s = store ?: run {
-            _error.value = "请先连接蓝牙设备后再上传"
+            _error.value = FileFailure("上传扩列图", uri.toString(), "请先连接蓝牙设备后再上传")
             return
         }
         viewModelScope.launch {
             _isLoading.value = true
             _error.value = null
+            var targetPath: String? = null
             try {
                 val (jpegBytes, thumbBytes) = withContext(Dispatchers.IO) {
                     val base = ImageCropper.load(uriContext, uri)
@@ -192,33 +204,43 @@ class DispImgViewModel(
                         oriented.bitmap.recycle()
                     }
                 }
+                if (s !== store) return@launch
                 val name = nextDefaultFileName()
+                targetPath = "/dispimg/$name"
                 _activeTransfer.value = TransferProgress(name, 0L, jpegBytes.size.toLong(), true)
                 val meta = withContext(Dispatchers.IO) {
                     s.upload(name, jpegBytes, thumbBytes) { current, total ->
-                        _activeTransfer.value = TransferProgress(name, current, total, true)
+                        if (s === store) _activeTransfer.value = TransferProgress(name, current, total, true)
                     }
                 }
-                _activeTransfer.value = null
-                if (s === store) {
-                    _cardMeta.update { it + (name to meta) }
-                }
+                if (s !== store) return@launch
+                _cardMeta.update { it + (name to meta) }
                 refresh()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to upload dispimg from $uri", e)
-                _error.value = "上传失败: ${e.message}"
+                if (s !== store) return@launch
                 _activeTransfer.value = null
+                val sourceName = selectedImageName(uriContext, uri)
+                if (s !== store) return@launch
+                _error.value = if (targetPath == null) {
+                    FileFailure("处理扩列图", sourceName, e.message ?: "无法读取或裁剪图片")
+                } else {
+                    FileFailure("上传扩列图", "$targetPath\n来源图片：$sourceName", e.message ?: "上传失败")
+                }
             } finally {
-                _isLoading.value = false
+                if (s === store) {
+                    _activeTransfer.value = null
+                    _isLoading.value = false
+                }
             }
         }
     }
 
     fun openPreview(name: String) {
         val s = store ?: run {
-            _error.value = "请先连接蓝牙设备"
+            _error.value = FileFailure("读取扩列图原图", "/dispimg/$name", "请先连接蓝牙设备")
             return
         }
         if (_isLoading.value || _activeTransfer.value != null) return
@@ -229,30 +251,33 @@ class DispImgViewModel(
             try {
                 val file = withContext(Dispatchers.IO) {
                     s.fetchFullFile(name, knownDigest) { current, total ->
-                        _activeTransfer.value = TransferProgress(name, current, total, false)
+                        if (s === store) _activeTransfer.value = TransferProgress(name, current, total, false)
                     }
                 }
-                _activeTransfer.value = null
-                if (s === store) _previewFile.value = file
+                if (s === store) _preview.value = Preview("/dispimg/$name", file)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to preview dispimg $name", e)
-                _error.value = "读取原图失败: ${e.message}"
-                _activeTransfer.value = null
+                if (s === store) {
+                    _error.value = FileFailure("读取扩列图原图", "/dispimg/$name", e.message ?: "无法读取原图")
+                }
             } finally {
-                _isLoading.value = false
+                if (s === store) {
+                    _activeTransfer.value = null
+                    _isLoading.value = false
+                }
             }
         }
     }
 
     fun closePreview() {
-        _previewFile.value = null
+        _preview.value = null
     }
 
     fun delete(name: String) {
         val s = store ?: run {
-            _error.value = "请先连接蓝牙设备"
+            _error.value = FileFailure("删除扩列图", "/dispimg/$name", "请先连接蓝牙设备")
             return
         }
         viewModelScope.launch {
@@ -268,7 +293,9 @@ class DispImgViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to delete dispimg $name", e)
-                _error.value = "删除失败: ${e.message}"
+                if (s === store) {
+                    _error.value = FileFailure("删除扩列图", "/dispimg/$name", e.message ?: "无法删除图片")
+                }
             } finally {
                 if (s === store) _isLoading.value = false
             }

@@ -95,6 +95,7 @@ class LocalMaterialStore(context: Context) {
     fun materialDir(uuid: String): File = File(root, uuid)
 
     fun delete(uuid: String) {
-        File(root, uuid).deleteRecursively()
+        require(safeName(uuid)) { "素材标识无效：$uuid" }
+        check(materialDir(uuid).deleteRecursively()) { "部分文件未能删除，请检查目录权限" }
     }
 }

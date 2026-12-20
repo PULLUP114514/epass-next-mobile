@@ -17,9 +17,9 @@ class RemoteMaterialStore(
 
     internal val packages = OperatorPackages(repo)
 
-    suspend fun download(material: RemoteMaterialInfo, localStore: LocalMaterialStore,
+    suspend fun download(material: RemoteMaterialInfo, localStore: LocalMaterialStore, onPath: (String) -> Unit = {},
                          onProgress: (String, Long, Long, Boolean) -> Unit) {
-        localStore.receive(material.uuid) { directory -> packages.download(material, directory, onProgress) }
+        localStore.receive(material.uuid) { directory -> packages.download(material, directory, onPath, onProgress) }
     }
 
     suspend fun delete(material: RemoteMaterialInfo) = packages.delete(material)
