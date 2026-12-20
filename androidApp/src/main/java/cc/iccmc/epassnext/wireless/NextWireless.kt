@@ -646,13 +646,17 @@ object NextWireless {
         check(ble === peer) { "设备已改变，请重新选择" }
         reboot = null
         var lastReport = 0L
+        var stage: OtaStage? = null
         suspend fun upload(wifi: ManagementHttp?) {
             check(ble === peer) { "设备已改变" }
-            installImages(AndroidOtaLink(wifi, peer), images) { update ->
+            installImages(AndroidOtaLink(wifi, peer), images, stage = {
+                stage = it
+                progress = null
+                firmware.message = it.message
+            }) { update ->
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastReport >= 250 || update.received == update.total || update.received == 0) {
                     progress = update
-                    firmware.message = "正在更新${update.target.title}"
                     lastReport = now
                 }
             }
@@ -660,8 +664,9 @@ object NextWireless {
         try {
             if (preferWifi) withManagementWifi(context) { upload(it) } else upload(null)
         } catch (e: Exception) {
-            val stage = progress?.target?.title ?: throw e
-            error("更新在$stage 阶段中断，请检查设备状态。部分固件可能已写入。\n${e.message.orEmpty()}")
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            val message = stage?.interrupted ?: throw e
+            throw IllegalStateException("$message\n${e.message.orEmpty()}", e)
         }
         val cmd = if (images.any { it.target == OtaTarget.BMC }) "ota-reboot" else "boot"
         check(ble === peer) { "固件已提交，连接已断开，请重连检查版本" }

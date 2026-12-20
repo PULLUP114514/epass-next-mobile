@@ -326,6 +326,24 @@ internal class AndroidOtaLink(private val wifi: ManagementHttp?, private val ble
         else check(http("POST", "/v1/control", value.encodeToByteArray()).decodeToString().startsWith("OK ")) { "设备未确认 OTA 控制命令" }
     }
 
+    override suspend fun bmcStaged(): Boolean {
+        val (staged, committed) = if (wifi != null) {
+            val info = JSONObject(http("GET", "/v1/bmc/firmware").decodeToString())
+            (info.opt("staged") as? Boolean) to (info.opt("committed") as? Boolean)
+        } else {
+            val fields = requireNotNull(ble).command("ota-status").split(' ')
+            fun flag(name: String) = when (fields.singleOrNull { it.startsWith("$name=") }) {
+                "$name=0" -> false
+                "$name=1" -> true
+                else -> null
+            }
+            flag("bmc_staged") to flag("bmc_committed")
+        }
+        check(staged != null && committed != null) { "设备未返回有效的 BMC 暂存状态" }
+        check(!committed) { "BMC 已提交，请先重启并核对版本" }
+        return staged
+    }
+
     private suspend fun state() = OtaAck.parse(if (wifi != null) http("GET", "/v1/status") else requireNotNull(ble).otaStatus())
     override suspend fun waitStage(stage: Int) {
         withTimeout(90000) { while (state().stage != stage) delay(150) }

@@ -59,6 +59,7 @@ class WirelessProtocolTest {
         val commands = mutableListOf<String>()
         var received = 0
         override suspend fun command(value: String) { commands += value }
+        override suspend fun bmcStaged() = received == image.size
         override suspend fun waitStage(stage: Int) { assertEquals(3, stage) }
         override suspend fun batchSize(target: OtaTarget) = 3
         override suspend fun send(frames: List<ByteArray>): OtaAck {
@@ -96,6 +97,7 @@ class WirelessProtocolTest {
         var failLast = false
         val link = object : OtaLink {
             override suspend fun command(value: String) { events.add(value) }
+            override suspend fun bmcStaged() = "image7" in events
             override suspend fun waitStage(stage: Int) { events.add("stage$stage") }
             override suspend fun batchSize(target: OtaTarget) = 8
             override suspend fun send(frames: List<ByteArray>): OtaAck {
@@ -109,18 +111,6 @@ class WirelessProtocolTest {
                     if (end) 4 else 3, 2)
             }
         }
-        fun image(target: OtaTarget): OtaImage {
-            val bytes = ByteArray(if (target == OtaTarget.ROOTFS) 131072 else 512)
-            when (target) {
-                OtaTarget.BMC -> bytes[0] = 0xe9.toByte()
-                OtaTarget.ROOTFS -> "UBI#".encodeToByteArray().copyInto(bytes)
-                else -> {
-                    ByteBuffer.wrap(bytes).putInt(0xd00dfeed.toInt()).putInt(bytes.size)
-                    "ePass Next OpenSBI".encodeToByteArray().copyInto(bytes, 40)
-                }
-            }
-            return OtaImage(target, bytes, ByteArray(32))
-        }
         val images = OtaTarget.entries.map(::image)
         installImages(link, images) {}
         assertEquals(listOf("ota-bmc", "stage3", "image7", "ota", "stage2",
@@ -129,6 +119,93 @@ class WirelessProtocolTest {
         failLast = true
         assertTrue(runCatching { installImages(link, images) {} }.isFailure)
         assertEquals("image2", events.last())
+    }
+
+    private fun image(target: OtaTarget): OtaImage {
+        val bytes = when (target) {
+            OtaTarget.BMC -> ByteArray(512).apply { this[0] = 0xe9.toByte() }
+            OtaTarget.ROOTFS -> "UBI#".encodeToByteArray().copyOf(131072)
+            OtaTarget.OPENSBI -> testOpenSbiFit()
+            OtaTarget.BOOT -> testBootFit()
+        }
+        return OtaImage(target, bytes, ByteArray(32))
+    }
+
+    private class OtaDevice(var staged: Boolean = false, val failure: String? = null) : OtaLink {
+        val events = mutableListOf<String>()
+        var commits = 0
+        private var target = 0
+        private fun event(value: String) {
+            events += value
+            if (value == failure) error("lost $value")
+        }
+        override suspend fun command(value: String) {
+            event(value)
+            when (value) {
+                "ota-abort" -> if (failure != "still staged") staged = false
+                "ota-bmc" -> staged = false
+                "ota-finish" -> if (staged) commits++
+            }
+        }
+        override suspend fun bmcStaged() = staged
+        override suspend fun waitStage(stage: Int) = event("stage$stage")
+        override suspend fun batchSize(target: OtaTarget) = 128
+        override suspend fun send(frames: List<ByteArray>): OtaAck {
+            val frame = ByteBuffer.wrap(frames.last()).order(ByteOrder.LITTLE_ENDIAN)
+            val op = frame.getInt(4)
+            when (op) {
+                10 -> { target = frame.getInt(36); event("begin$target") }
+                11 -> if ("data$target" == failure) error("lost batch")
+                12 -> {
+                    event("end$target")
+                    if (target == 7 || failure == "foreign BMC") staged = true
+                }
+            }
+            val pos = frame.getInt(16) + if (op == 11) frame.getInt(20) else 0
+            return OtaAck(frame.getInt(8).toLong() and 0xffffffffL, frame.getInt(12), pos, pos,
+                if (op == 12) 4 else 3, if (target == 7) 3 else 2)
+        }
+    }
+
+    @Test fun maintenanceAndBeginFailuresNameTheNewTargetAndFinishIsSeparate() = runBlocking {
+        val images = listOf(OtaTarget.BMC, OtaTarget.BOOT, OtaTarget.ROOTFS).map(::image)
+        for ((fault, expected) in mapOf("ota-bmc" to OtaTarget.BMC, "ota" to OtaTarget.BOOT,
+            "stage2" to OtaTarget.BOOT, "begin2" to OtaTarget.ROOTFS, "data2" to OtaTarget.ROOTFS,
+            "end2" to OtaTarget.ROOTFS, "ota-finish" to null)) {
+            val device = OtaDevice(failure = fault)
+            var stage: OtaStage? = null
+            val result = runCatching { installImages(device, images, { stage = it }) {} }
+            assertTrue(fault, result.isFailure)
+            if (expected != null) {
+                assertEquals(fault, expected, (stage as OtaStage.Image).target)
+                assertTrue(stage!!.interrupted.contains(expected.title))
+                assertFalse("ota-finish" in device.events)
+            } else {
+                assertEquals(OtaStage.Commit, stage)
+                assertTrue(stage!!.interrupted.contains("提交结果待确认"))
+            }
+        }
+    }
+
+    @Test fun nandOnlyCannotCommitAnotherRunsStagedBmc() = runBlocking {
+        val boot = image(OtaTarget.BOOT)
+        for (staged in listOf(false, true)) {
+            val device = OtaDevice(staged)
+            installImage(device, boot) {}
+            val cleanup = if (staged) listOf("ota-abort") else emptyList()
+            assertEquals(cleanup + listOf("ota", "stage2", "begin1", "end1", "ota-finish"), device.events)
+            assertEquals(0, device.commits)
+        }
+        for (fault in listOf("ota-abort", "still staged", "foreign BMC")) {
+            val device = OtaDevice(true, fault)
+            assertTrue(runCatching { installImage(device, boot) {} }.isFailure)
+            assertFalse("ota-finish" in device.events)
+            if (fault != "foreign BMC") assertFalse("ota" in device.events)
+        }
+        val combined = OtaDevice(staged = true)
+        installImages(combined, listOf(boot, image(OtaTarget.BMC))) {}
+        assertFalse("ota-abort" in combined.events)
+        assertEquals(1, combined.commits)
     }
 
     @Test fun bmcChecksCrcHashEndAndDurableBeforeFinish() = runBlocking {
