@@ -252,14 +252,14 @@ private fun StreetPassNotice(onResult: (Boolean) -> Unit) {
 
 @Composable
 internal fun ConnectedStreetPass(pass: StreetPass, library: BadgeLibrary = rememberBadgeLibrary(),
-                                 readInbox: suspend () -> List<Encounter>) {
+                                 readInbox: suspend () -> EncounterInbox) {
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<PassStatus?>(null) }
     var card by remember { mutableStateOf<PassCard?>(null) }
     var editing by rememberSaveable { mutableStateOf(false) }
     var openLibrary by rememberSaveable { mutableStateOf(false) }
     var collect by rememberSaveable { mutableStateOf<ByteArray?>(null) }
-    var inbox by remember { mutableStateOf(emptyList<Encounter>()) }
+    var inbox by remember { mutableStateOf(EncounterInbox()) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var inboxError by remember { mutableStateOf("") }
@@ -285,7 +285,7 @@ internal fun ConnectedStreetPass(pass: StreetPass, library: BadgeLibrary = remem
         try {
             inbox = readInbox()
         } catch (e: WirelessFiles.FileError) {
-            if (e.errno == 2L) inbox = emptyList() else inboxError = e.message.orEmpty()
+            if (e.errno == 2L) inbox = EncounterInbox() else inboxError = e.message.orEmpty()
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { inboxError = e.message ?: "名册读取失败" }
     }
@@ -360,12 +360,22 @@ internal fun ConnectedStreetPass(pass: StreetPass, library: BadgeLibrary = remem
                     }
                 }
                 item {
-                    Text("擦身名册 · ${inbox.size}", style = MaterialTheme.typography.titleLarge)
+                    Text("擦身名册 · ${inbox.entries.size}", style = MaterialTheme.typography.titleLarge)
                     if (current.unread > 0) Text("还有 ${current.unread} 条记录待通行证同步，请稍后刷新。")
                     if (inboxError.isNotEmpty()) Text(inboxError, color = MaterialTheme.colorScheme.error)
-                    else if (!busy && inbox.isEmpty()) Text("暂无名片，靠近其他开启擦身的通行证即可交换。")
+                    else if (!busy) {
+                        if (inbox.failedLines > 0) {
+                            val prefix = if (inbox.entries.isEmpty()) "名册中全部" else "另有"
+                            val tail = if (inbox.incompleteTail) "末行可能尚未写完，" else ""
+                            Text("$prefix ${inbox.failedLines} 条记录无法解析。${tail}请稍后刷新。",
+                                color = MaterialTheme.colorScheme.error)
+                        } else if (inbox.entries.isEmpty()) {
+                            Text("暂无名片，靠近其他开启擦身的通行证即可交换。")
+                        }
+                        if (inbox.limited) Text("仅显示最近 ${inbox.entries.size} 张名片。")
+                    }
                 }
-                items(inbox, key = { it.card.id }) { record ->
+                items(inbox.entries, key = { it.card.id }) { record ->
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             CardPreview(record.card)
