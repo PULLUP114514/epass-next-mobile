@@ -18,6 +18,15 @@ import java.security.MessageDigest
 class HotspotRecoveryTest {
     private val denied = IOException("管理连接失败", SocketException("Binding socket to network 102 failed: EPERM"))
 
+    @Test fun onlyTheCurrentOpenActivityCanRequestHotspotApproval() {
+        requireHotspotOwner(current = true, closing = false)
+        for ((current, closing) in listOf(false to false, true to true, false to true)) {
+            assertThrows(kotlinx.coroutines.CancellationException::class.java) {
+                requireHotspotOwner(current, closing)
+            }
+        }
+    }
+
     @Test fun capabilityProbeRecoversFromSuccessiveResetsOnTheSameRoute() = runBlocking {
         var reads = 0
         var checks = 0
