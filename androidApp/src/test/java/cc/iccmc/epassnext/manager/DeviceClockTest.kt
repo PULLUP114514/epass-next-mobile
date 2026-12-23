@@ -26,6 +26,18 @@ class DeviceClockTest {
         }
     }
 
+    @Test fun validButWrongTimeZoneOrHourCannotConfirmSync() {
+        for (force in listOf(false, true)) {
+            for (status in listOf("1 1 -240 1 1796658000", "1 1 -300 1 1796661600", "1 1 -300 1 1796654400")) {
+                assertThrows(IllegalStateException::class.java) {
+                    runBlocking { syncDeviceClock(force, 1796658000, -300) {
+                        if (it == "time-status") status else "applied"
+                    } }
+                }
+            }
+        }
+    }
+
     @Test fun manualDoesNotReportSuccessForDisabledOrInvalidClock() {
         assertThrows(IllegalStateException::class.java) { runBlocking { syncDeviceClock(true, 1796658000, 0) { "disabled" } } }
         assertThrows(IllegalStateException::class.java) { runBlocking {

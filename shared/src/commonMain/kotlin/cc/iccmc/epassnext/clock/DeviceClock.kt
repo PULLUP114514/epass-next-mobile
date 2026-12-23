@@ -20,8 +20,15 @@ fun clockRequest(force: Boolean, epoch: Long, offsetMinutes: Int): String {
 }
 
 suspend fun syncDeviceClock(force: Boolean, epoch: Long, offsetMinutes: Int, command: suspend (String) -> String): DeviceClock? {
+    val start = kotlin.time.TimeSource.Monotonic.markNow()
     val result = command(clockRequest(force, epoch, offsetMinutes)).trim()
     if (!force && result == "disabled") return null
     check(result == "applied") { "设备未确认校时：$result" }
-    return DeviceClock.parse(command("time-status")).also { check(it.valid) { "校时后设备时间无效" } }
+    return DeviceClock.parse(command("time-status")).also {
+        check(it.valid) { "校时后设备时间无效" }
+        check(it.offsetMinutes == offsetMinutes) { "校时后设备时区与请求不符，请刷新核对" }
+        // Device seconds can advance while the two BLE commands are in flight.
+        val elapsed = start.elapsedNow().inWholeSeconds
+        check(it.epoch - epoch in -1L..(elapsed + 2)) { "校时后设备时间与请求不符，请刷新核对" }
+    }
 }
