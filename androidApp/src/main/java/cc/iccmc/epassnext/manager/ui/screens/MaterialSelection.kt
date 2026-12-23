@@ -41,7 +41,7 @@ internal fun MaterialSelection(batch: MaterialBatch, materials: List<MaterialInf
                 Spacer(Modifier.weight(1f))
                 if (batch.phase == BatchPhase.Sending) {
                     OutlinedButton(shape = MaterialTheme.shapes.small, onClick = batch::pauseAfterItem, enabled = !batch.pauseRequested) {
-                        Text(if (batch.pauseRequested) "即将暂停" else "传完此项后暂停")
+                        Text(if (batch.pauseRequested) "正在暂停" else "暂停后续发送和等待")
                     }
                 } else if (!batch.running && batch.needsRefresh) {
                     Button(shape = MaterialTheme.shapes.small, onClick = batch::retryRefresh) { Text("重试提交索引") }

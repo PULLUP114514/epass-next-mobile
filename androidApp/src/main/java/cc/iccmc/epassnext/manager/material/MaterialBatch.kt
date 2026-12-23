@@ -267,7 +267,7 @@ internal class MaterialBatch(
                 var entry = ""
                 try {
                     withContext(Dispatchers.IO) {
-                        store.packages.stage(id, storage, payload, onEntry = { entry = it },
+                        store.packages.stage(id, storage, payload, pause = { pauseRequested }, onEntry = { entry = it },
                             checkTarget = { if (storage == MaterialStorage.SD) space(http.materialCapacity()) }) { file, bytes, total, _ ->
                             progress.value = FileProgress(file, bytes, total)
                         }

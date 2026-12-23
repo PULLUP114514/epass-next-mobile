@@ -63,7 +63,7 @@ internal class OperatorPackages(private val device: LibraryDevice) {
         }
     }
 
-    private suspend fun job(req: JSONObject): JSONObject {
+    private suspend fun job(req: JSONObject, pause: () -> Boolean = { false }): JSONObject {
         val id = operatorRequestId()
         req.put("job", id)
         try {
@@ -84,6 +84,7 @@ internal class OperatorPackages(private val device: LibraryDevice) {
                 check(error == 0) { "板端素材任务失败 errno=$error" }
                 return result.getJSONObject("result")
             }
+            if (pause()) throw UnconfirmedOperatorJob(IOException("已暂停等待设备结果"))
             delay(180)
         }
     }
@@ -96,7 +97,7 @@ internal class OperatorPackages(private val device: LibraryDevice) {
     }
 
     suspend fun stage(batch: String, storage: MaterialStorage, payload: MaterialPayload,
-                      checkTarget: suspend () -> Unit, onEntry: (String) -> Unit = {},
+                      checkTarget: suspend () -> Unit, pause: () -> Boolean = { false }, onEntry: (String) -> Unit = {},
                       progress: (String, Long, Long, Boolean) -> Unit) {
         payload.requireCurrent()
         payload.requireUploadable(batch, onEntry)
@@ -143,7 +144,7 @@ internal class OperatorPackages(private val device: LibraryDevice) {
         onEntry("")
         payload.requireCurrent()
         checkTarget()
-        job(request("commit", "batch" to batch))
+        job(request("commit", "batch" to batch), pause)
     }
 
     suspend fun download(item: RemoteMaterialInfo, directory: File, onPath: (String) -> Unit = {},

@@ -226,6 +226,34 @@ class OperatorPackagesTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun pauseStopsPendingJobAndReleasesBatchWithoutReplay() = runBlocking {
+        val dir = Files.createTempDirectory("pause").toFile()
+        try {
+            File(dir, "epconfig.json").writeText("""{"uuid":"$validUuid","loop":{"file":"clip"}}""")
+            File(dir, "clip").writeText("video")
+            val id = operatorRequestId()
+            val dev = Device()
+            val base = "/assets/.epass-operators-$id"
+            dev.onRequest = { req -> when (req.getString("action")) {
+                "prepare" -> JSONObject().put("stage", "$base/data").put("manifest", "$base/manifest.json")
+                "commit" -> JSONObject().put("job", req.getString("job"))
+                "poll" -> JSONObject().put("pending", true)
+                else -> JSONObject()
+            } }
+            val manager = OperatorPackages(dev)
+            val failure = runCatching {
+                withTimeout(5000) {
+                    manager.inBatch(id) {
+                        manager.stage(id, MaterialStorage.NAND, MaterialPayload(validUuid, snapshotEntries(dir)),
+                            {}, pause = { dev.actions.count { it == "poll" } == 2 }) { _, _, _, _ -> }
+                    }
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is UnconfirmedOperatorJob)
+            assertEquals(listOf("begin", "prepare", "commit", "poll", "poll", "end"), dev.actions)
+        } finally { dir.deleteRecursively() }
+    }
+
     private fun Device.export(base: String, files: Map<String, ByteArray>): JSONArray {
         val rows = JSONArray()
         files.forEach { (name, bytes) ->
