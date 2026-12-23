@@ -181,24 +181,31 @@ fun WirelessToolPage(tool: String, back: () -> Unit) {
         if (tool == "boot-diagnostics") BootCaptureControls()
     }
 }
+internal class DiagnosticTail(val bytes: ByteArray = byteArrayOf(), val trimmed: Boolean = false) {
+    fun append(packet: ByteArray): DiagnosticTail {
+        val joined = bytes + packet
+        return if (joined.size <= 8192) DiagnosticTail(joined, trimmed)
+        else DiagnosticTail(joined.copyOfRange(joined.size - 8192, joined.size), true)
+    }
+}
+
 @Composable
 internal fun DiagnosticsDialog(close: () -> Unit) {
+    var lost by remember { mutableLongStateOf(0L) }
     var showBmc by remember { mutableStateOf(true) }
-    var bmc by remember { mutableStateOf(byteArrayOf()) }
-    var uart by remember { mutableStateOf(byteArrayOf()) }
+    var bmc by remember { mutableStateOf(DiagnosticTail()) }
+    var uart by remember { mutableStateOf(DiagnosticTail()) }
     var error by remember { mutableStateOf("") }
     LaunchedEffect(Unit) {
         try {
-            NextWireless.monitorDiagnostics { isBmc, packet ->
-                val old = if (isBmc) bmc else uart
-                val joined = old + packet
-                val tail = if (joined.size <= 8192) joined else joined.copyOfRange(joined.size - 8192, joined.size)
-                if (isBmc) bmc = tail else uart = tail
+            NextWireless.monitorDiagnostics({ lost = it }) { isBmc, packet ->
+                if (isBmc) bmc = bmc.append(packet) else uart = uart.append(packet)
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = e.message ?: "蓝牙订阅失败" }
     }
-    val data = if (showBmc) bmc else uart
+    val tail = if (showBmc) bmc else uart
+    val data = tail.bytes
     val scroll = rememberScrollState()
     LaunchedEffect(data, showBmc) { scroll.scrollTo(scroll.maxValue) }
     AlertDialog(
@@ -210,6 +217,9 @@ internal fun DiagnosticsDialog(close: () -> Unit) {
                     FilterChip(showBmc, { showBmc = true }, { Text("BMC 日志") })
                     FilterChip(!showBmc, { showBmc = false }, { Text("APP 串口") })
                 }
+                if (lost > 0) Text("蓝牙诊断队列已溢出，丢失 $lost 个通知，日志不完整",
+                    color = MaterialTheme.colorScheme.error)
+                if (tail.trimmed) Text("当前页面仅显示最近 8192 字节", style = MaterialTheme.typography.bodySmall)
                 if (error.isNotEmpty()) Text(error)
                 SelectionContainer {
                     Text(if (data.isEmpty()) "等待设备输出…" else data.decodeToString(),

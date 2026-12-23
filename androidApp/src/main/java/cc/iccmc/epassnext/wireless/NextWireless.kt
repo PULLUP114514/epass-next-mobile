@@ -496,9 +496,9 @@ object NextWireless {
         return MaterialCapacity.parse(id, reply)
     }
 
-    internal suspend fun monitorDiagnostics(consume: (Boolean, ByteArray) -> Unit) {
+    internal suspend fun monitorDiagnostics(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) {
         check(!busy) { "请等待当前设备操作结束" }
-        requireNotNull(ble) { "蓝牙未连接" }.monitor(consume)
+        requireNotNull(ble) { "蓝牙未连接" }.monitor(onLoss, consume)
     }
 
     internal suspend fun readBleFileFrame(peer: JSONObject, request: ByteArray): ByteArray {

@@ -15,6 +15,7 @@ import kotlinx.coroutines.selects.select
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 private val serviceId = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
 private val controlId = UUID.fromString("6e400004-b5a3-f393-e0a9-e50e24dcca9e")
@@ -58,6 +59,14 @@ internal fun canSelectDevice(connectable: Boolean, pairable: Boolean, rescue: Bo
 
 internal fun BleBondRecord.matchesScan(address: String, tail: String?): Boolean =
     lastAddress.equals(address, ignoreCase = true) && (tail == null || deviceId.endsWith(tail, ignoreCase = true))
+
+internal class DiagnosticInbox {
+    private val dropped = AtomicLong()
+    val packets = Channel<Pair<Boolean, ByteArray>>(256, BufferOverflow.DROP_OLDEST) {
+        dropped.incrementAndGet()
+    }
+    val lost get() = dropped.get()
+}
 
 internal class BleLiveStream(private val consume: (Boolean, ByteArray) -> Unit) {
     val failure = CompletableDeferred<Throwable>()
@@ -296,7 +305,7 @@ internal class NextBle(private val onDisconnect: (NextBle) -> Unit) {
     suspend fun readFiles(request: ByteArray) = link().readFiles(request)
     suspend fun otaStatus() = link().otaStatus()
     suspend fun sendOtaFrame(frame: ByteArray) = link().sendOtaFrame(frame)
-    suspend fun monitor(consume: (Boolean, ByteArray) -> Unit) = link().monitor(consume)
+    suspend fun monitor(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) = link().monitor(onLoss, consume)
     suspend fun monitorUart(ready: () -> Unit, onOverrun: (Long) -> Unit, consume: (ByteArray) -> Unit) =
         link().monitorUart(ready, onOverrun, consume)
     suspend fun writeUart(data: ByteArray) = link().writeUart(data)
@@ -636,10 +645,12 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
         try { return block() } finally { subscriptions.unlock() }
     }
 
-    suspend fun monitor(consume: (Boolean, ByteArray) -> Unit) = ownSubscriptions { monitorLocked(consume) }
+    suspend fun monitor(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) =
+        ownSubscriptions { monitorLocked(onLoss, consume) }
 
-    private suspend fun monitorLocked(consume: (Boolean, ByteArray) -> Unit) = mutex.withLock {
-        val inbox = Channel<Pair<Boolean, ByteArray>>(256, BufferOverflow.DROP_OLDEST)
+    private suspend fun monitorLocked(onLoss: (Long) -> Unit, consume: (Boolean, ByteArray) -> Unit) = mutex.withLock {
+        val queue = DiagnosticInbox()
+        val inbox = queue.packets
         diagnostics = inbox
         val enabled = mutableListOf<UUID>()
         try {
@@ -658,6 +669,7 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
                 add(inbox.receive())
                 delay(90)
                 for (i in 0 until 64) add(inbox.tryReceive().getOrNull() ?: break)
+                onLoss(queue.lost)
                 if (bmc.size() > 0) consume(true, bmc.toByteArray())
                 if (uart.size() > 0) consume(false, uart.toByteArray())
             }
