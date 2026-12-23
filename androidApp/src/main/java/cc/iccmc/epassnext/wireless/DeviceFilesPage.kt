@@ -219,6 +219,7 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
     var destination by rememberSaveable { mutableStateOf("") }
     var jump by rememberSaveable { mutableStateOf<String?>(null) }
     var newFolder by rememberSaveable(path) { mutableStateOf(false) }
+    var directoryChanged by remember(path, retry) { mutableStateOf(false) }
     var readError by remember(path, retry, cursor) { mutableStateOf("") }
     if (newFolder && stat?.directory == true) {
         NewFolderDialog(path, busy, onDismiss = { newFolder = false }) { target ->
@@ -351,8 +352,9 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
             val meta = stat ?: withBleFiles(peer) { it.stat(source) }.also { stat = it }
             when {
                 meta.directory -> {
-                    val page = withBleFiles(peer) { it.listPage(source, offset) }
-                    names.addAll(page.names.filter(seen::add))
+                    val lastName = names.lastOrNull()
+                    val page = withBleFiles(peer) { it.listPageAfter(source, offset, lastName) }
+                    names.addAll(page.accept(seen))
                     next = page.next
                 }
                 meta.regular -> {
@@ -365,6 +367,11 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                 else -> error = FileFailure("打开文件", source, "此条目是符号链接或特殊文件。")
             }
         } catch (e: CancellationException) { throw e }
+        catch (e: WirelessFiles.DirectoryChanged) {
+            directoryChanged = true
+            next = null
+            readError = e.message.orEmpty()
+        }
         catch (e: Exception) { readError = e.localizedMessage ?: "读取失败" }
         finally { loading = false }
     }
@@ -399,7 +406,9 @@ private fun FilesBrowser(peer: JSONObject, downloads: DeviceDownloads, chooseDes
                 else -> "打开设备路径"
             }
             FileOperationError(operation, path, readError, Modifier.weight(1f))
-            TextButton(enabled = !busy, onClick = { readAttempt++ }) { Text("重试") }
+            TextButton(enabled = !busy, onClick = { if (directoryChanged) retry++ else readAttempt++ }) {
+                Text(if (directoryChanged) "刷新" else "重试")
+            }
         }
         if (stat?.directory == true) key(path, retry) {
             DirectoryList(peer, path, names, next, busy || readError.isNotEmpty() || jump != null || upload != null || newFolder,

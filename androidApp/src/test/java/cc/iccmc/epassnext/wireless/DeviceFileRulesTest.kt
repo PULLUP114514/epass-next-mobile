@@ -156,7 +156,8 @@ class DeviceFileRulesTest {
         repeat(2) {
             device.statPaths.clear()
             device.files.recheckUploadTarget(target, clock)
-            assertEquals(3, device.statPaths.count { it == temporary })
+            // A one-name page needs a separate overlap check before each continuation.
+            assertEquals(6, device.statPaths.count { it == temporary })
         }
     }
 

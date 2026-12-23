@@ -42,16 +42,19 @@ internal fun uploadPathError(path: String): String? {
 // resolves generated short names that never appear in readdir.
 private fun WirelessFiles.hasEntry(parent: String, name: String, writing: Boolean, onPage: () -> Unit): Boolean {
     val candidate = if (writing) DeviceNameIndex().apply { add(name) } else null
+    val seen = mutableSetOf<String>()
     var cursor = 0L
+    var lastName: String? = null
     var conflict: String? = null
     do {
-        val page = listPage(parent, cursor)
+        val page = listPageAfter(parent, cursor, lastName, onPage)
         onPage()
-        for (other in page.names) {
+        for (other in page.accept(seen)) {
             if (other == name) return true
             if (conflict == null && candidate?.conflict(other) != null) conflict = other
         }
         cursor = page.next ?: break
+        lastName = page.names.last()
     } while (true)
     check(conflict == null) { "「$name」与已有的「$conflict」大小写或短文件名冲突，请使用原名或换一个名称" }
     return false

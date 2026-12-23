@@ -212,11 +212,22 @@ class WirelessFiles(
 
     fun isDirectory(path: String) = stat(path).directory
 
-    data class DirectoryPage(val names: List<String>, val next: Long?)
+    class DirectoryChanged : IllegalStateException("目录已变化，请刷新后重试")
+
+    data class DirectoryPage(val names: List<String>, val next: Long?) {
+        fun accept(seen: MutableSet<String>): List<String> {
+            if (names.any { it in seen } || names.toSet().size != names.size) throw DirectoryChanged()
+            seen.addAll(names)
+            return names
+        }
+    }
 
     fun listPage(path: String, cursor: Long): DirectoryPage {
         require(cursor >= 0)
-        val reply = call(4, path, cursor, 1916)
+        val reply = try { call(4, path, cursor, 1916) } catch (e: FileError) {
+            if (e.errno == 116L) throw DirectoryChanged()
+            throw e
+        }
         if (reply.data.isEmpty()) return DirectoryPage(emptyList(), null)
         val names = mutableListOf<String>()
         var pos = 0
@@ -230,16 +241,38 @@ class WirelessFiles(
             names.add(name)
             pos += length
         }
-        check(reply.next > cursor) { "设备返回的目录游标无效" }
+        // FS_LIST v1 also accepts legacy ordinal cursors. Versioned replies
+        // carry the generation in the high word and advance only the low word.
+        val generation = reply.next ushr 32
+        if (reply.next <= cursor || (cursor != 0L && generation != cursor ushr 32) ||
+            (generation != 0L && (reply.next ushr 62 != 1L || reply.next and 0xffffffffL == 0L))) {
+            throw DirectoryChanged()
+        }
         return DirectoryPage(names, reply.next)
+    }
+
+    // Older servers use a row number and reopen the directory on every read.
+    // Overlap by one row so removing an earlier entry cannot skip the next one.
+    fun listPageAfter(path: String, cursor: Long, lastName: String?, onOverlap: () -> Unit = {}): DirectoryPage {
+        if (cursor == 0L || cursor ushr 32 != 0L) return listPage(path, cursor)
+        val page = listPage(path, cursor - 1)
+        if (lastName == null || page.names.firstOrNull() != lastName) throw DirectoryChanged()
+        if (page.next != cursor - 1 + page.names.size) throw DirectoryChanged()
+        // A service may cap replies at one name. Only an empty reply means EOF.
+        if (page.names.size == 1) {
+            onOverlap()
+            return listPage(path, cursor)
+        }
+        return DirectoryPage(page.names.drop(1), page.next)
     }
 
     fun list(path: String): List<String> {
         val names = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
         var cursor = 0L
         while (true) {
-            val page = listPage(path, cursor)
-            names.addAll(page.names)
+            val page = listPageAfter(path, cursor, names.lastOrNull())
+            names.addAll(page.accept(seen))
             check(names.size <= 65536) { "目录项数量过多" }
             cursor = page.next ?: return names
         }
