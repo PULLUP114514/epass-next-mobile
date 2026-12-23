@@ -78,6 +78,9 @@ internal object OnlineCatalog {
 
     fun <T> poster(item: CatalogItem, decode: (InputStream) -> T) = read(item.poster, decode)
 
+    internal fun downloadProgress(count: Long, total: Long): Float =
+        (count.toDouble() / total * 0.9).coerceIn(0.0, 0.9).toFloat()
+
     suspend fun download(item: CatalogItem, target: File, progress: (Float) -> Unit) = withContext(Dispatchers.IO) {
         val digest = MessageDigest.getInstance("SHA-256")
         var count = 0L
@@ -92,7 +95,7 @@ internal object OnlineCatalog {
                     check(count <= item.bytes) { "素材包超出清单大小" }
                     digest.update(buffer, 0, n)
                     output.write(buffer, 0, n)
-                    progress(count.toFloat() / item.bytes)
+                    progress(downloadProgress(count, item.bytes))
                 }
             }
         }

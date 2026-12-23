@@ -5,6 +5,12 @@ import org.junit.Test
 import java.nio.file.Files
 
 class OnlineCatalogTest {
+    @Test fun downloadingEvenTheLastByteDoesNotCompleteImport() {
+        assertEquals(0f, OnlineCatalog.downloadProgress(0, 300), 0f)
+        assertEquals(0.45f, OnlineCatalog.downloadProgress(150, 300), 0f)
+        assertEquals(0.9f, OnlineCatalog.downloadProgress(300, 300), 0f)
+    }
+
     private val id = "174b8bad-e594-4546-8432-38316cc01b93"
     private val row = """{
         "uuid":"$id","name":"测试","version":3,"badges":["高清重制","蔚蓝档案"],

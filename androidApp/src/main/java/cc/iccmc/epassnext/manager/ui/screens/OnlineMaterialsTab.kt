@@ -114,7 +114,13 @@ internal fun OnlineMaterialsTab(viewModel: MaterialsViewModel, modifier: Modifie
                 }
             }
             importing?.let {
-                Text("正在导入  ${it.name}   ${(progress * 100).toInt()}%", Modifier.padding(horizontal = 16.dp))
+                val stage = when {
+                    progress >= 1f -> "导入完成"
+                    progress >= 0.95f -> "正在解压并导入"
+                    progress >= 0.9f -> "正在校验"
+                    else -> "正在下载"
+                }
+                Text("$stage  ${it.name}   ${(progress * 100).toInt()}%", Modifier.padding(horizontal = 16.dp))
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
             }
             if (catalog != null && visible.isEmpty()) {

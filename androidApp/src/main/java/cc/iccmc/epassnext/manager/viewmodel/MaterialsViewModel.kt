@@ -265,9 +265,11 @@ class MaterialsViewModel(
                     val file = File.createTempFile("next-", ".zip", application.cacheDir)
                     try {
                         OnlineCatalog.download(item, file) { importProgress.value = it }
+                        importProgress.value = 0.95f
                         file.inputStream().use { ZipImport.import(application, it, item.uuid) { name -> entry = name } }
                         entry = ""
                         _localMaterials.value = localStore.listMaterials()
+                        importProgress.value = 1f
                     } finally {
                         file.delete()
                     }
