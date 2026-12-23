@@ -161,10 +161,15 @@ private suspend fun uploadDocument(
 fun DeviceFilesPage() {
     // Keep the picker registered even if the device disconnects while saving.
     val downloads = viewModel<DeviceDownloads>()
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
+    val journal = remember(context) { DownloadJournal(context.noBackupFilesDir, context.cacheDir) }
+    LaunchedEffect(downloads, journal) { downloads.recover(journal) }
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri == null) downloads.finish(null)
-        else downloads.finish { requireNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入目标文件" } }
+        else downloads.finish(journal, uri.toString()) {
+            requireNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入目标文件" }
+        }
     }
     val peer = NextWireless.identity
     if (!NextWireless.connected || peer == null) {
