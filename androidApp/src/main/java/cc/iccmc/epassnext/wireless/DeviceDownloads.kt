@@ -121,6 +121,10 @@ internal class DownloadJournal(private val root: File, private val cacheDir: Fil
 
 internal fun downloadDetails(source: String, destination: String) = "手机目标：$destination\n通行证来源：$source"
 
+internal fun downloadFailure(source: String, destination: String, cause: Exception) =
+    FileFailure("保存下载文件", downloadDetails(source, destination),
+        "保存失败，目标文件可能不完整：${cause.message.orEmpty()}")
+
 internal class DeviceDownloads(private val state: SavedStateHandle) : ViewModel() {
     var saving by mutableStateOf(false)
         private set
@@ -185,8 +189,7 @@ internal class DeviceDownloads(private val state: SavedStateHandle) : ViewModel(
             } catch (failure: Exception) {
                 status.value = ""
                 file.delete()
-                this@DeviceDownloads.failure = FileFailure("保存下载文件", source,
-                    "保存失败，目标文件可能不完整：${failure.message.orEmpty()}")
+                this@DeviceDownloads.failure = downloadFailure(source, destination, failure)
             } finally {
                 saving = false
             }
