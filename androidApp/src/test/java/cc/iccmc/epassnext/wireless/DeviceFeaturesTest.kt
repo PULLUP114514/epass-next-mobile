@@ -100,6 +100,29 @@ class DeviceFeaturesTest {
         assertFalse(result.limited)
     }
 
+    @Test fun malformedUpdatesCannotHideReadableCards() {
+        val good = """{"peer_id":"010203040506070A","name":"博士","ts":1}"""
+        val newer = good.replace(":1}", ":2}")
+        val broken = listOf(
+            newer.replace("010203040506070A", "0000000000000000"),
+            newer.replace("\"博士\"", "null"),
+            newer.replace("\"博士\"", "33"),
+            newer.replace("博士", ""),
+            newer.replace("博士", "名".repeat(17)),
+            newer.dropLast(1) + ""","icon_kind":2}""",
+            newer.dropLast(1) + ""","icon_kind":"bad"}""",
+            newer.dropLast(1) + ""","bio":null}""",
+            newer.dropLast(1) + ""","bio":"${"签".repeat(81)}"}""",
+        )
+        val damaged = broken.joinToString("\n")
+        assertEquals(EncounterInbox(failedLines = broken.size), parseEncounters(damaged.encodeToByteArray()))
+        val mixed = parseEncounters("$good\n$damaged\n${good.lowercase()}".encodeToByteArray())
+        assertEquals(broken.size, mixed.failedLines)
+        assertEquals("010203040506070a", mixed.entries.single().card.id)
+        assertEquals("博士", mixed.entries.single().card.name)
+        assertEquals(1L, mixed.entries.single().time)
+    }
+
     @Test fun encountersDistinguishEmptyBadAndPartiallyWrittenInboxes() {
         val good = """{"peer_id":"0102030405060708","name":"博士"}"""
         val bad = """{"peer_id":"bad","name":"无效"}"""

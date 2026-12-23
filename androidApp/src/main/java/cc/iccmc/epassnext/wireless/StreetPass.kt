@@ -103,9 +103,16 @@ private fun parseEncounter(line: String): Encounter {
     val json = JSONTokener(line)
     val item = json.nextValue() as JSONObject
     require(json.nextClean() == '\u0000')
-    val id = item.getString("peer_id")
-    unhex(id, 8)
-    val badge = if (item.optInt("icon_kind") == 1) {
+    // Android's getString coerces JSON null to "null". Validate the stored
+    // types before de-duplication so a corrupt update cannot hide a valid card.
+    val peer = unhex(item.get("peer_id") as String, 8)
+    require(peer.any { it != 0.toByte() })
+    val name = item.get("name") as String
+    val bio = if (item.has("bio")) item.get("bio") as String else ""
+    val kind = if (item.has("icon_kind")) item.get("icon_kind") as Int else 0
+    require(kind in 0..1 && name.isNotBlank() && name.encodeToByteArray().size <= 48)
+    require(bio.encodeToByteArray().size <= if (kind == 1) 153 else 240)
+    val badge = if (kind == 1) {
         val palette = item.getJSONArray("palette")
         val output = ByteBuffer.allocate(264).order(ByteOrder.LITTLE_ENDIAN)
         repeat(4) { output.putShort(palette.getInt(it).toShort()) }
@@ -114,7 +121,7 @@ private fun parseEncounter(line: String): Encounter {
         val id = item.optInt("preset_id")
         byteArrayOf(id.toByte(), (id ushr 8).toByte())
     }
-    val card = PassCard(id, item.getString("name"), item.optString("bio"), badge)
+    val card = PassCard(hex(peer), name, bio, badge)
     return Encounter(card, item.optLong("ts"), item.optInt("count", 1), item.optInt("rssi"))
 }
 
