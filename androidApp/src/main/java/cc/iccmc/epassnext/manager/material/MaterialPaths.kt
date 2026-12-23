@@ -104,9 +104,16 @@ internal fun MaterialPayload.requireUploadable(batch: String, onEntry: (String) 
     val limit = materialPathLimit(batch)
     for (file in files) {
         onEntry(file.path)
+        require(file.path.count { it == '/' } <= 32) { "素材目录不能超过 32 层：${file.path}" }
         paths.addFile(file.path, file.bytes, limit)
     }
     onEntry("epconfig.json")
-    val config = files.single { it.path == "epconfig.json" }.file.readText()
+    val entry = files.single { it.path == "epconfig.json" }
+    require(entry.bytes <= 128 * 1024) { "epconfig.json 不能超过 128 KiB" }
+    val config = entry.file.readText()
     paths.checkReferences(JSONObject(config), limit) { path -> files.find { it.path == path }?.bytes }
+    onEntry("")
+    require(Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}").matches(uuid)) {
+        "通行证需要带连字符的 36 位素材 UUID，请检查 epconfig.json 的 uuid"
+    }
 }

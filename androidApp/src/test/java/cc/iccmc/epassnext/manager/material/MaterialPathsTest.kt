@@ -16,6 +16,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 class MaterialPathsTest {
+    private val validUuid = "a0000000-0000-4000-8000-000000000001"
     private val batch = operatorRequestId()
     @get:Rule val temporary = TemporaryFolder()
     private val loop = ""","loop":{"file":"loop.mp4"}"""
@@ -24,15 +25,33 @@ class MaterialPathsTest {
     private fun payload(uuid: String, vararg paths: String, size: Long = 1) =
         MaterialPayload(uuid, (listOf("epconfig.json", "loop.mp4") + paths).map {
             val source = if (it == "epconfig.json") config else File(temporary.root, it)
-            MaterialPayloadFile(source, it, if (it in paths) size else 1, FileTime.fromMillis(0), null)
+            val bytes = when (it) {
+                "epconfig.json" -> source.length()
+                in paths -> size
+                else -> 1
+            }
+            MaterialPayloadFile(source, it, bytes, FileTime.fromMillis(0), null)
         })
 
+    @Test fun preflightUsesReceiverLimitsForDirectoryDepthAndConfigBytes() {
+        config.writeText(config.readText().padEnd(128 * 1024))
+        payload(validUuid, "d/".repeat(32) + "clip").requireUploadable(batch)
+        assertThrows(IllegalArgumentException::class.java) {
+            payload(validUuid, "d/".repeat(33) + "clip").requireUploadable(batch)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            payload(validUuid.replace("-", "")).requireUploadable(batch)
+        }
+        config.appendText(" ")
+        assertThrows(IllegalArgumentException::class.java) { payload(validUuid).requireUploadable(batch) }
+    }
+
     @Test fun checksUuidAndAllPathSegmentsWithoutNormalizingNames() {
-        payload("unit", "图标/Résumé.png", "图标/Re\u0301sume\u0301.png", "other/Résumé.png",
+        payload(validUuid, "图标/Résumé.png", "图标/Re\u0301sume\u0301.png", "other/Résumé.png",
             "manifest.json", "free~1.txt", "中".repeat(85)).requireUploadable(batch)
         for (path in listOf("a?/x", "a./x", "a/x ", "a/b:c", "a/a\\b", "a/\u007f", "a//x", "a/../x",
             "a/" + "中".repeat(85) + "x")) {
-            val error = assertThrows(IllegalArgumentException::class.java) { payload("unit", path).requireUploadable(batch) }
+            val error = assertThrows(IllegalArgumentException::class.java) { payload(validUuid, path).requireUploadable(batch) }
             assertTrue(error.message.orEmpty().contains(path))
         }
         assertThrows(IllegalArgumentException::class.java) { payload("bad:id").requireUploadable(batch) }
@@ -49,41 +68,41 @@ class MaterialPathsTest {
         )) {
             for ((a, b) in listOf(first to second, second to first)) {
                 val error = assertThrows(IllegalArgumentException::class.java) {
-                    payload("unit", a, b).requireUploadable(batch)
+                    payload(validUuid, a, b).requireUploadable(batch)
                 }
                 assertTrue(error.message.orEmpty().contains(b))
                 assertTrue(error.message.orEmpty().contains(a.substringBefore('/')))
             }
         }
-        assertThrows(IllegalArgumentException::class.java) { payload("unit", "EPCONF~1.JSO").requireUploadable(batch) }
+        assertThrows(IllegalArgumentException::class.java) { payload(validUuid, "EPCONF~1.JSO").requireUploadable(batch) }
     }
 
     @Test fun longestStagedPathLeavesOneByteInSmallFramesAndSizeLimitIsPerFile() {
         val prefix = "/sd/assets/.epass-operators-$batch/data/"
         val folders = ("中".repeat(85) + "/").repeat(7)
         val path = folders + "x".repeat(1915 - (prefix + folders).encodeToByteArray().size)
-        payload("unit", path, "video.mp4", size = 0xffff_ffffL).requireUploadable(batch)
-        assertThrows(IllegalArgumentException::class.java) { payload("unit", path + "x").requireUploadable(batch) }
+        payload(validUuid, path, "video.mp4", size = 0xffff_ffffL).requireUploadable(batch)
+        assertThrows(IllegalArgumentException::class.java) { payload(validUuid, path + "x").requireUploadable(batch) }
         assertThrows(IllegalArgumentException::class.java) { ZipImport.import(temporary.root, archive("unit", path + "x")) }
         ZipImport.import(temporary.root, archive("unit", path))
         val error = assertThrows(IllegalArgumentException::class.java) {
-            payload("unit", "video.mp4", size = 0x1_0000_0000L).requireUploadable(batch)
+            payload(validUuid, "video.mp4", size = 0x1_0000_0000L).requireUploadable(batch)
         }
         assertTrue(error.message.orEmpty().contains("video.mp4"))
     }
 
     @Test fun preflightLeavesInvalidItemsPendingAndKeepsSuccessfulOnesOutOfRetries() = runBlocking {
         val results = BatchResults()
-        results.items = listOf("unit", "UNIT", "bad").map { BatchItem(it, it) }
+        results.items = listOf(validUuid, validUuid.uppercase(), "bad").map { BatchItem(it, it) }
         fun load(uuid: String) = if (uuid == "bad") payload(uuid, "icons/bad?.jpg") else payload(uuid)
-        assertEquals(listOf("unit"), results.preflight(batch, ::load).map { it.uuid })
-        assertTrue(results.items[1].error?.reason.orEmpty().contains("unit"))
+        assertEquals(listOf(validUuid), results.preflight(batch, ::load).map { it.uuid })
+        assertTrue(results.items[1].error?.reason.orEmpty().contains(validUuid))
         assertTrue(results.items[2].error?.reason.orEmpty().contains("icons/bad?.jpg"))
         assertEquals("预检素材", results.items[2].error?.operation)
         assertTrue(results.items[2].error?.path.orEmpty().contains("bad/icons/bad?.jpg"))
-        results.published("unit")
+        results.published(validUuid)
         assertTrue(results.preflight(batch, ::load).isEmpty())
-        assertEquals(listOf("UNIT", "bad"), results.pending.map { it.uuid })
+        assertEquals(listOf(validUuid.uppercase(), "bad"), results.pending.map { it.uuid })
     }
 
     @Test fun newUuidsCheckCatalogDirectoryNamesWhileReplacementsKeepTheirOldDirectory() {
@@ -131,7 +150,7 @@ class MaterialPathsTest {
         )) {
             config.writeText("""{"uuid":"unit","version":2$extra}""")
             val error = assertThrows(IllegalArgumentException::class.java) {
-                payload("unit", "Media/clip.mp4").requireUploadable(batch)
+                payload(validUuid, "Media/clip.mp4").requireUploadable(batch)
             }
             assertTrue(error.message.orEmpty().contains("epconfig.json 中的 $field"))
             val importError = assertThrows(IllegalArgumentException::class.java) {
@@ -148,7 +167,7 @@ class MaterialPathsTest {
         val empty = ""","loop":{"file":"empty.mp4"}"""
         config.writeText("""{"version":2,"uuid":"unit"$empty}""")
         val error = assertThrows(IllegalArgumentException::class.java) {
-            payload("unit", "empty.mp4", size = 0).requireUploadable(batch)
+            payload(validUuid, "empty.mp4", size = 0).requireUploadable(batch)
         }
         assertTrue(error.message.orEmpty().contains("引用的文件为空"))
         val fromZip = assertThrows(IllegalArgumentException::class.java) {

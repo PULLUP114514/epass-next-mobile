@@ -20,6 +20,7 @@ import java.nio.file.Files
 import java.security.MessageDigest
 
 class OperatorPackagesTest {
+    private val validUuid = "a0000000-0000-4000-8000-000000000001"
     private class Device : LibraryDevice {
         val actions = mutableListOf<String>()
         val files = mutableMapOf<String, ByteArray>()
@@ -141,7 +142,7 @@ class OperatorPackagesTest {
         try {
             File(dir, "epconfig.json").writeText("""{"version":2,"uuid":"unit"}""")
             File(dir, "bad:name").writeText("legacy")
-            val payload = MaterialPayload("unit", snapshotEntries(dir))
+            val payload = MaterialPayload(validUuid, snapshotEntries(dir))
             val dev = Device()
             for (storage in MaterialStorage.entries) {
                 val failure = runCatching {
@@ -169,7 +170,7 @@ class OperatorPackagesTest {
             File(dir, "epconfig.json").writeText("""{"loop":{"file":"folder/photo.png"}}""")
             File(dir, "folder").mkdir()
             File(dir, "folder/photo.png").writeText("image")
-            val payload = MaterialPayload("unit", snapshotEntries(dir))
+            val payload = MaterialPayload(validUuid, snapshotEntries(dir))
             val id = operatorRequestId()
             val base = "/sd/assets/.epass-operators-$id"
             val dev = Device()
@@ -199,10 +200,10 @@ class OperatorPackagesTest {
     @Test fun uploadUsesServerStagingAndVerifiableManifestWithIdempotentCommit() = runBlocking {
         val dir = Files.createTempDirectory("operator-src").toFile()
         try {
-            val cfg = """{"version":2,"uuid":"unit-a","name":"unit","loop":{"file":"icons/cover.png"}}""".encodeToByteArray()
+            val cfg = """{"version":2,"uuid":"$validUuid","name":"unit","loop":{"file":"icons/cover.png"}}""".encodeToByteArray()
             File(dir, "epconfig.json").writeBytes(cfg)
             val photo = File(dir, "icons/cover.png").also { it.parentFile!!.mkdirs(); it.writeBytes(byteArrayOf(29,5,2)) }
-            val payload = MaterialPayload("unit-a", snapshotEntries(dir))
+            val payload = MaterialPayload(validUuid, snapshotEntries(dir))
             val dev = Device()
             val id = operatorRequestId()
             val base = "/assets/.epass-operators-$id"
