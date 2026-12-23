@@ -401,7 +401,7 @@ object NextWireless {
         suspend fun confirm(route: WifiRoute) {
             route.use {
                 checkPeer()
-                check(ManagementHttp(origin.toString(), token, it).use { client -> client.confirmAccess().optInt("protocol") } == 1)
+                check(ManagementHttp(origin.toString(), token, it).use { client -> client.confirmAccess(::checkPeer).optInt("protocol") } == 1)
                 checkPeer()
             }
         }

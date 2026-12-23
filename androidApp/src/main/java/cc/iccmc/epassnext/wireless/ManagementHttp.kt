@@ -17,10 +17,14 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.Inet4Address
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlin.concurrent.withLock
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
@@ -56,31 +60,72 @@ internal fun interruptedResponse(error: IOException) = generateSequence<Throwabl
         it is IOException && message.contains("unexpected end of stream", true)
 }
 
-// 刚接入热点时 TCP 可能尚未稳定。只重试能力查询，不重新执行后续管理操作。
-internal suspend fun probeCapabilities(
+private fun transientCapabilityFailure(error: IOException): Boolean {
+    val causes = generateSequence<Throwable>(error) { it.cause }
+    if (causes.any {
+        val message = it.message.orEmpty()
+        it is DeviceHttpException || it is SecurityException ||
+            it is ErrnoException && (it.errno == OsConstants.EPERM || it.errno == OsConstants.EACCES) ||
+            message.contains("EPERM", true) || message.contains("EACCES", true) ||
+            message.contains("permission denied", true) || message.contains("operation not permitted", true)
+    }) return false
+    // 单独的 Failed to connect 没有给出原因，不能据此认定是瞬时故障。
+    return interruptedResponse(error) || causes.any {
+        val message = it.message.orEmpty()
+        it is SocketTimeoutException ||
+            it is ErrnoException && (it.errno == OsConstants.ETIMEDOUT || it.errno == OsConstants.ECONNRESET) ||
+            it is SocketException && (message.contains("ETIMEDOUT", true) || message.contains("timed out", true))
+    }
+}
+
+private fun capabilityFailure(systemDefault: Boolean, error: IOException, previous: List<IOException>): IOException {
+    val last = if (!systemDefault && socketBindingDenied(error)) {
+        // 外层可能改用通过设备验证的系统路由，保留原路由被拒绝的原因。
+        Logger.getLogger("ManagementHttp").log(Level.WARNING, "设备 Wi-Fi 绑定被拒绝", error)
+        IOException("Android 拒绝将管理连接绑定到设备 Wi-Fi。请检查 VPN 的局域网访问设置或网络管理策略（EPERM）。", error)
+    } else error
+    if (previous.isEmpty()) return last
+    val reason = last.message?.takeIf { it.isNotBlank() } ?: last.javaClass.simpleName
+    return IOException("查询设备管理能力失败（已尝试 ${previous.size + 1} 次）。\n$reason", last).apply {
+        previous.forEach { addSuppressed(it) }
+    }
+}
+
+// 热点刚就绪时只探测管理能力。每轮直达 requestOnce，避免叠加普通读取的即时重试。
+private inline fun readCapabilitiesWithRetry(
     systemDefault: Boolean,
     checkPeer: () -> Unit,
-    read: suspend () -> JSONObject,
+    pause: (Long) -> Unit,
+    read: () -> JSONObject,
 ): JSONObject {
-    repeat(4) { attempt ->
-        currentCoroutineContext().ensureActive()
+    val failures = mutableListOf<IOException>()
+    val backoff = longArrayOf(300, 600, 1200)
+    while (true) {
         checkPeer()
         try {
             return read()
         } catch (e: IOException) {
-            val denied = !systemDefault && generateSequence<Throwable>(e) { it.cause }.any {
-                (it is ErrnoException && it.errno == OsConstants.EPERM) || it.message?.contains("EPERM") == true
-            }
-            if (!denied && !interruptedResponse(e)) throw e
-            if (attempt == 3) {
-                if (denied) throw IOException("Android 拒绝将管理连接绑定到设备 Wi-Fi。请检查 VPN 的局域网访问设置或网络管理策略（EPERM）。", e)
-                throw e
-            }
-            delay(250L shl attempt)
+            val wait = backoff.getOrNull(failures.size)
+            if (wait == null || !transientCapabilityFailure(e)) throw capabilityFailure(systemDefault, e, failures)
+            failures.add(e)
+            Logger.getLogger("ManagementHttp").log(Level.WARNING, "第 ${failures.size} 次查询设备管理能力失败，${wait} ms 后重试", e)
+            pause(wait)
+        } catch (e: IllegalStateException) {
+            // 例如响应超限。保留原有错误类型，取消时不修改协程的异常。
+            if (e !is CancellationException) failures.forEach { e.addSuppressed(it) }
+            throw e
         }
     }
-    error("无法连接设备")
 }
+
+internal suspend fun probeCapabilities(
+    systemDefault: Boolean,
+    checkPeer: () -> Unit,
+    read: suspend () -> JSONObject,
+): JSONObject = readCapabilitiesWithRetry(systemDefault, {
+    currentCoroutineContext().ensureActive()
+    checkPeer()
+}, { delay(it) }) { read() }
 
 internal fun replayableRead(method: String, path: String, data: ByteArray?): Boolean {
     if (method == "GET") return data == null && path in setOf("/v1/capabilities", "/v1/boot-logo", "/v1/status")
@@ -188,8 +233,22 @@ internal fun managementOrigin(input: String): URI {
     } catch (_: Exception) { throw IllegalArgumentException(invalid) }
 }
 
-class ManagementHttp internal constructor(origin: String, private val token: String, private val route: WifiRoute) : Closeable {
+class ManagementHttp internal constructor(
+    origin: String,
+    private val token: String,
+    private val route: WifiRoute,
+    private val openConnection: (URL) -> HttpURLConnection,
+) : Closeable {
+    // Keep the primary constructor binary-compatible with already built test APKs.
+    internal constructor(origin: String, token: String, route: WifiRoute) : this(
+        origin, token, route,
+        { url ->
+            (if (route.systemDefault) url.openConnection(java.net.Proxy.NO_PROXY)
+            else requireNotNull(route.network).openConnection(url, java.net.Proxy.NO_PROXY)) as HttpURLConnection
+        },
+    )
     private val base = managementOrigin(origin)
+    private val firstCapabilityQuery = AtomicBoolean(true)
     private var closed = false
     private val requests = mutableSetOf<HttpURLConnection>()
     internal val available get() = synchronized(requests) { !closed && !route.lost.isCompleted }
@@ -229,17 +288,22 @@ class ManagementHttp internal constructor(origin: String, private val token: Str
         catch (_: org.json.JSONException) { throw IOException("设备返回了无效的管理能力数据") }
     }
 
-    fun capabilities(): JSONObject = parseCapabilities(request("GET", "/v1/capabilities"))
+    private fun probeOnce(): JSONObject = wire.withLock {
+        // 探测只读小响应，避免连续超时沿用文件传输的 65 秒等待。
+        parseCapabilities(requestOnce("GET", "/v1/capabilities", null, 8192, connectTimeout = 3000, readTimeout = 3000))
+    }
 
-    internal suspend fun confirmAccess(checkPeer: () -> Unit = {}): JSONObject =
-        probeCapabilities(route.systemDefault, checkPeer) {
-            withContext(Dispatchers.IO) {
-                // 避免与普通 GET 的即时重试叠加，每轮只发一次请求。
-                wire.withLock {
-                    parseCapabilities(requestOnce("GET", "/v1/capabilities", null, 8192))
-                }
-            }
-        }
+    fun capabilities(): JSONObject {
+        // 直接建立会话的同步调用方也可能用此方法发出首个请求。
+        if (firstCapabilityQuery.getAndSet(false))
+            return readCapabilitiesWithRetry(route.systemDefault, {}, Thread::sleep, ::probeOnce)
+        return parseCapabilities(request("GET", "/v1/capabilities"))
+    }
+
+    internal suspend fun confirmAccess(checkPeer: () -> Unit = {}): JSONObject {
+        firstCapabilityQuery.set(false)
+        return probeCapabilities(route.systemDefault, checkPeer) { withContext(Dispatchers.IO) { probeOnce() } }
+    }
 
     fun getLogo(): String = request("GET", "/v1/boot-logo").decodeToString()
     fun putLogo(gzip: ByteArray): String {
@@ -271,19 +335,19 @@ class ManagementHttp internal constructor(origin: String, private val token: Str
             }
         }
 
-    private fun requestOnce(method: String, path: String, bytes: ByteArray?, responseLimit: Int): ByteArray {
+    private fun requestOnce(method: String, path: String, bytes: ByteArray?, responseLimit: Int,
+                            connectTimeout: Int = 7000, readTimeout: Int = 65000): ByteArray {
         synchronized(requests) { check(!closed) { "该设备的 Wi-Fi 管理会话已关闭" } }
         val url = base.resolve(path).toURL()
         check(!route.lost.isCompleted) { "网络已切换，请重新连接设备" }
-        val conn = (if (route.systemDefault) url.openConnection(java.net.Proxy.NO_PROXY)
-            else requireNotNull(route.network).openConnection(url, java.net.Proxy.NO_PROXY)) as HttpURLConnection
+        val conn = openConnection(url)
         synchronized(requests) {
             check(!closed) { "该设备的 Wi-Fi 管理会话已关闭" }
             requests.add(conn)
         }
         try {
-            conn.connectTimeout = 7000
-            conn.readTimeout = 65000
+            conn.connectTimeout = connectTimeout
+            conn.readTimeout = readTimeout
             conn.instanceFollowRedirects = false
             conn.useCaches = false
             conn.requestMethod = method

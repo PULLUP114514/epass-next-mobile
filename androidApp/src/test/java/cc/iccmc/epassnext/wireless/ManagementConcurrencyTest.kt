@@ -2,9 +2,12 @@ package cc.iccmc.epassnext.wireless
 
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.IOException
 import java.net.*
 import java.nio.ByteBuffer
@@ -26,6 +29,20 @@ class ManagementConcurrencyTest {
         "http://${address.hostAddress}:$port", "0123456789abcdef".repeat(2), WifiRoute(null, CompletableDeferred()) {}
     )
 
+    // 在响应头处注入故障，避免不同 JVM 的 HTTP 实现自行重连，干扰应用层尝试计数。
+    private fun session(body: String = """{"protocol":1}""", respond: HttpURLConnection.() -> Int) =
+        ManagementHttp("192.168.4.1", "0123456789abcdef".repeat(2), WifiRoute(null, CompletableDeferred()) {}) { url ->
+            object : HttpURLConnection(url) {
+                override fun connect() {}
+                override fun disconnect() {}
+                override fun usingProxy() = false
+                override fun getOutputStream() = ByteArrayOutputStream()
+                override fun getResponseCode() = respond()
+                override fun getInputStream() = body.byteInputStream()
+                override fun getContentLengthLong() = body.encodeToByteArray().size.toLong()
+            }
+        }
+
     private fun frame(op: Int) = ByteBuffer.allocate(33).order(ByteOrder.LITTLE_ENDIAN).apply {
         putInt(0, 0x31534645)
         putShort(4, 1)
@@ -33,6 +50,98 @@ class ManagementConcurrencyTest {
         putInt(28, 1)
         put(32, '/'.code.toByte())
     }.array()
+
+    @Test fun firstSuccessDoesNotRetryOrChangeLaterCapabilityReads() = runBlocking {
+        var calls = 0
+        session {
+            assertEquals("GET", requestMethod)
+            assertEquals("/v1/capabilities", url.path)
+            if (++calls == 1) {
+                assertEquals(3000, connectTimeout)
+                assertEquals(3000, readTimeout)
+                200
+            } else {
+                assertEquals(7000, connectTimeout)
+                assertEquals(65000, readTimeout)
+                throw SocketTimeoutException("read timed out")
+            }
+        }.use { http ->
+            assertEquals(1, http.confirmAccess().getInt("protocol"))
+            assertEquals(1, calls)
+            assertThrows(SocketTimeoutException::class.java) { http.capabilities() }
+            assertEquals(2, calls)
+        }
+    }
+
+    @Test fun directFirstQueryRecoversFromResetAndTimeout() {
+        var calls = 0
+        session {
+            when (++calls) {
+                1 -> throw SocketException("Connection reset")
+                2 -> throw SocketTimeoutException("connect timed out")
+                else -> 200
+            }
+        }.use { assertEquals(1, it.capabilities().getInt("protocol")) }
+        assertEquals(3, calls)
+    }
+
+    @Test fun bothCapabilityEntryPointsStopAtFourRequestsAndRetainEveryError() = runBlocking {
+        for (direct in listOf(false, true)) {
+            val errors = listOf(SocketException("Connection reset"), EOFException("short response"),
+                SocketTimeoutException("read timed out"), SocketException("Connection reset by peer"))
+            var calls = 0
+            var checks = 0
+            session { throw errors[calls++] }.use { http ->
+                val failure = runCatching {
+                    if (direct) http.capabilities() else http.confirmAccess { checks++ }
+                }.exceptionOrNull()
+                assertTrue(failure is IOException)
+                assertEquals(4, calls)
+                if (!direct) assertEquals(calls, checks)
+                assertTrue(failure!!.message.orEmpty().contains("4 次"))
+                assertTrue(failure.message.orEmpty().contains("Connection reset by peer"))
+                assertEquals(errors.last().message, failure.cause?.message)
+                assertEquals(errors.dropLast(1).map { it.message }, failure.suppressed.map { it.message })
+            }
+        }
+    }
+
+    @Test fun httpRejectionAndInvalidCapabilitiesStopEvenAfterAReset() = runBlocking {
+        for (code in listOf(401, 403, 429, 500, 503, 200)) {
+            var calls = 0
+            session("not-json") { calls++; code }.use { http ->
+                val failure = runCatching { http.confirmAccess() }.exceptionOrNull()
+                assertTrue(failure is IOException)
+                assertEquals(1, calls)
+            }
+        }
+        for ((code, body, reason) in listOf(Triple(503, "", "HTTP 503"),
+                Triple(200, "not-json", "无效的管理能力数据"), Triple(200, "x".repeat(8193), "管理数据过长"))) {
+            var calls = 0
+            session(body) { if (++calls == 1) throw SocketException("Connection reset") else code }.use { http ->
+                val failure = runCatching { http.confirmAccess() }.exceptionOrNull()
+                assertEquals(2, calls)
+                assertTrue(failure!!.message.orEmpty().contains(reason))
+                assertEquals("Connection reset", failure.suppressed.single().message)
+            }
+        }
+    }
+
+    @Test fun lostResponsesNeverReplayWritesUploadCommitControlOrOta() {
+        var calls = 0
+        session { calls++; throw SocketException("Connection reset") }.use { http ->
+            fun once(method: String, path: String, data: ByteArray? = null) {
+                val before = calls
+                assertThrows(SocketException::class.java) { http.request(method, path, data) }
+                assertEquals(before + 1, calls)
+            }
+            for (op in listOf(3, 7, 15, 17, 19, 20, 21, 22)) once("POST", "/v1/files", frame(op))
+            once("POST", "/v1/control", "ota-commit".encodeToByteArray())
+            once("POST", "/v1/channels/ota", ByteArray(2052))
+            once("PUT", "/v1/boot-logo", byteArrayOf(1))
+            once("DELETE", "/v1/boot-logo")
+        }
+    }
 
     @Test fun independentReadsCannotOccupyMultipleC3Sockets() {
         val ip = localAddress()

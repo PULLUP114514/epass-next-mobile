@@ -9,6 +9,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
 import java.io.EOFException
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -32,22 +33,24 @@ class HotspotRecoveryTest {
         assertEquals(reads, checks)
     }
 
-    @Test fun capabilityProbeStopsAtFourAndReturnsTheLastFailure() = runBlocking {
+    @Test fun capabilityProbeRecoversFromConnectAndReadTimeouts() = runBlocking {
         var reads = 0
-        val last = SocketException("Connection reset")
-        val error = runCatching {
-            probeCapabilities(true, {}) {
-                if (++reads < 4) throw EOFException()
-                throw last
+        val caps = probeCapabilities(false, {}) {
+            when (++reads) {
+                1 -> throw ConnectException("connect failed: ETIMEDOUT")
+                2 -> throw IOException("response interrupted", SocketTimeoutException("read timed out"))
+                else -> JSONObject().put("protocol", 1)
             }
-        }.exceptionOrNull()
-        assertSame(last, error)
-        assertEquals(4, reads)
+        }
+        assertEquals(1, caps.getInt("protocol"))
+        assertEquals(3, reads)
     }
 
     @Test fun capabilityProbeDoesNotRetryUnrelatedErrorsOrSystemRouteDenial() = runBlocking {
         for (failure in listOf(IOException("HTTP 403"), IOException("无效的管理能力数据"),
-                SocketTimeoutException("read timed out"), denied)) {
+                ConnectException("Failed to connect to /192.168.4.1:80"), ConnectException("Connection refused"),
+                SocketException("Network is unreachable"), SocketException("EACCES (Permission denied)"),
+                IOException("unexpected end of stream", denied), denied)) {
             var reads = 0
             val error = runCatching { probeCapabilities(true, {}) { reads++; throw failure } }.exceptionOrNull()
             assertSame(failure, error)
@@ -58,7 +61,7 @@ class HotspotRecoveryTest {
     @Test fun lostPeerAndCancellationStopTheCapabilityProbe() = runBlocking {
         var reads = 0
         val error = runCatching {
-            probeCapabilities(false, { check(reads == 0) }) { reads++; throw denied }
+            probeCapabilities(false, { check(reads == 0) }) { reads++; throw SocketException("Connection reset") }
         }.exceptionOrNull()
         assertTrue(error is IllegalStateException)
         assertEquals(1, reads)
@@ -74,13 +77,23 @@ class HotspotRecoveryTest {
         assertEquals(2, reads)
     }
 
-    @Test fun retriesOnlyBoundHandshakeAfterPermissionDenial() = runBlocking {
+    @Test fun bindingDenialSkipsRetriesAndPreservesTheVerifiedRouteFallback() = runBlocking {
         val calls = mutableListOf<String>()
+        val verified = JSONObject()
         val http = probeHotspotRoutes(preferSystem = false, systemSupported = true, checkPeer = {},
-            boundProbe = { calls += "bound-capabilities"; throw denied },
-            provenSystemProbe = { calls += "proof-and-capabilities"; "verified" })
-        assertEquals("verified", http)
+            boundProbe = { probeCapabilities(false, {}) { calls += "bound-capabilities"; throw denied } },
+            provenSystemProbe = { calls += "proof-and-capabilities"; verified })
+        assertSame(verified, http)
         assertEquals(listOf("bound-capabilities", "proof-and-capabilities"), calls)
+    }
+
+    @Test fun bindingDenialWithoutFallbackShowsThePolicyHintImmediately() = runBlocking {
+        var reads = 0
+        val failure = runCatching { probeCapabilities(false, {}) { reads++; throw denied } }.exceptionOrNull()
+        assertEquals(1, reads)
+        assertSame(denied, failure?.cause)
+        assertTrue(failure!!.message.orEmpty().contains("EPERM"))
+        assertTrue(failure.message.orEmpty().contains("VPN"))
     }
 
     @Test fun policyDenialOnOlderSystemAndUnrelatedErrorsPreserveOriginalFailure() {
