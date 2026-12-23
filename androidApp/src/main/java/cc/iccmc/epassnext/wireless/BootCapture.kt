@@ -80,8 +80,8 @@ internal object BootCapture {
             }
         }
         try {
-            val log = withContext(Dispatchers.IO) { BootDiagnosticFile.create(context, session.id) }
-            output = log
+            val log = createCaptureOutput({ BootDiagnosticFile.create(context, session.id) }) { output = it }
+            currentCoroutineContext().ensureActive()
             session.ble.captureBoot(
                 onChunk = { isBmc, bytes ->
                     log.append(isBmc, bytes)
@@ -118,6 +118,10 @@ internal object BootCapture {
         }
     }
 }
+
+// withContext 返回到主线程前可能被取消，在创建线程把日志交给 finally 收尾。
+internal suspend fun <T> createCaptureOutput(create: () -> T, own: (T) -> Unit): T =
+    withContext(Dispatchers.IO) { create().also(own) }
 
 class BootCaptureService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
