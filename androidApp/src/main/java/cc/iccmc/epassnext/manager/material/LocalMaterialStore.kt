@@ -10,6 +10,10 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -50,6 +54,7 @@ class LocalMaterialStore internal constructor(
                         move(path, destination)
                     }
                 }
+                path.name.startsWith("build-") && path !in generating -> path.deleteRecursively()
                 path.name.startsWith("incoming-") && receiving == null -> path.deleteRecursively()
             }
         }
@@ -99,6 +104,23 @@ class LocalMaterialStore internal constructor(
         }
     }
 
+    internal suspend fun generate(uuid: String, build: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
+        val stage = synchronized(directoryLock) {
+            check(imports.isDirectory || imports.mkdirs())
+            Files.createTempDirectory(imports.toPath(), "build-").toFile().also { generating.add(it) }
+        }
+        try {
+            build(stage)
+            currentCoroutineContext().ensureActive()
+            importPackage(uuid, stage)
+        } finally {
+            synchronized(directoryLock) {
+                generating.remove(stage)
+                stage.deleteRecursively()
+            }
+        }
+    }
+
     internal fun importPackage(uuid: String, directory: File) = synchronized(directoryLock) {
         val target = targetForWrite(uuid)
         require(!target.exists()) { "素材 $uuid 已存在" }
@@ -111,6 +133,7 @@ class LocalMaterialStore internal constructor(
 
     private companion object {
         // 接收任务串行。只在操作本机目录时加锁，下载期间仍可刷新和操作其它素材。
+        val generating = mutableSetOf<File>()
         val importsLock = Mutex()
         val directoryLock = Any()
         var receiving: File? = null
