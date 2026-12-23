@@ -13,7 +13,14 @@ enum class OtaTarget(val wire: Int, val limit: Int, val title: String) {
         when (this) {
             BOOT -> validateBootFit(bytes)
             ROOTFS -> require(bytes.size % (128 shl 10) == 0 && bytes.le(0, 4) == 0x23494255L) { "根文件系统需要按 128 KiB 对齐的 UBI 镜像" }
-            BMC -> require(bytes.size >= 288 && bytes[0].toInt() and 255 == 0xe9) { "请选择 ESP 应用镜像" }
+            BMC -> {
+                // ESP32-C3 image header (24), first segment header (8), esp_app_desc_t (256).
+                val project = "epass_bmc".encodeToByteArray().copyOf(32)
+                require(bytes.size >= 288 && bytes.le(0, 1) == 0xe9L && bytes.le(12, 2) == 5L &&
+                    bytes.le(32, 4) == 0xabcd5432L && bytes.copyOfRange(80, 112).contentEquals(project)) {
+                    "请选择 ESP32-C3 的 epass_bmc.bin 应用镜像，请勿选择 bootloader.bin"
+                }
+            }
             OPENSBI -> {
                 val total = bytes.takeIf { it.size >= 40 }?.let {
                     (4..7).fold(0) { size, index -> (size shl 8) or (it[index].toInt() and 255) }

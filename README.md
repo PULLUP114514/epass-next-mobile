@@ -179,6 +179,8 @@ Android 管理器从同一工作区的 `f1c_epass/devmanager` 迁入。投屏模
 
 整包更新至少需要 Linux 启动镜像和根文件系统，并须包含发布清单指定的默认更新目标。确认后会校验 ZIP，依次写入包内全部 OTA 目标，提交成功后请求重启。CH32 随 BMC 更新。齿轮救援时通过「⋮ → 单镜像救援」直接选择镜像。Linux 启动镜像请选择同时包含设备树和内核的完整 `boot.itb`。
 
+在「系统更新 → ⋮ → 单镜像救援」选择 BMC 时，请使用 ESP32-C3 的 `epass_bmc.bin`。管理器会先核对芯片、应用描述头和项目名。误选 `bootloader.bin`、分区表或其他芯片的应用时，管理器会提示重新选择，通行证继续正常运行。
+
 本轮不更新 BMC 时，管理器会先清除上次暂存但未提交的 BMC。最终提交前会再次核对暂存状态。若提示提交结果待确认，请先检查设备状态和版本，避免重复提交。
 
 环境变量 `EPASS_TEST_RELEASE` 可指定系统 ZIP 的绝对路径，运行 `./gradlew :androidApp:testDebugUnitTest` 验证构建产物，运行 `./gradlew :androidApp:connectedDebugAndroidTest` 检查两个入口的清单与移除交互。

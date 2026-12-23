@@ -123,7 +123,7 @@ class WirelessProtocolTest {
 
     private fun image(target: OtaTarget): OtaImage {
         val bytes = when (target) {
-            OtaTarget.BMC -> ByteArray(512).apply { this[0] = 0xe9.toByte() }
+            OtaTarget.BMC -> bmcImage()
             OtaTarget.ROOTFS -> "UBI#".encodeToByteArray().copyOf(131072)
             OtaTarget.OPENSBI -> testOpenSbiFit()
             OtaTarget.BOOT -> testBootFit()
@@ -233,7 +233,7 @@ class WirelessProtocolTest {
     }
 
     @Test fun bmcChecksCrcHashEndAndDurableBeforeFinish() = runBlocking {
-        val data = ByteArray(7100) { (it % 251).toByte() }.also { it[0] = 0xe9.toByte() }
+        val data = bmcImage(7100)
         val image = OtaImage(OtaTarget.BMC, data, MessageDigest.getInstance("SHA-256").digest(data))
         val good = MockBmc(data, false)
         installImage(good, image) {}
