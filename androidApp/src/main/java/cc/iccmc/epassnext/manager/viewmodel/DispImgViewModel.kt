@@ -94,12 +94,10 @@ class DispImgViewModel(
             try {
                 val list = withContext(Dispatchers.IO) { s.list() }
                 if (s !== store || gen != refreshGeneration) return@launch
-                val validNames = list.map { it.name }.toSet()
-                _cardMeta.update { prev -> prev.filterKeys { it in validNames } }
-                _images.value = list.map { item ->
-                    val existing = _cardMeta.value[item.name]
-                    if (existing != null) item.copy(sizeBytes = existing.sizeBytes) else item
-                }
+                // A client can replace a file without changing its name or length.
+                _preview.value = null
+                _cardMeta.value = emptyMap()
+                _images.value = list
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -245,6 +243,7 @@ class DispImgViewModel(
         }
         if (_isLoading.value || _activeTransfer.value != null) return
         val knownDigest = _cardMeta.value[name]?.digest
+        val gen = refreshGeneration
         viewModelScope.launch {
             _isLoading.value = true
             _error.value = null
@@ -254,7 +253,7 @@ class DispImgViewModel(
                         if (s === store) _activeTransfer.value = TransferProgress(name, current, total, false)
                     }
                 }
-                if (s === store) _preview.value = Preview("/dispimg/$name", file)
+                if (s === store && gen == refreshGeneration) _preview.value = Preview("/dispimg/$name", file)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
