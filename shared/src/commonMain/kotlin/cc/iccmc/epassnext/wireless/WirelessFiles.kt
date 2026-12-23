@@ -266,6 +266,12 @@ class WirelessFiles(
 
     fun readTo(path: String, size: Long, consume: (ByteArray) -> Unit) {
         require(size >= 0)
+        readContents(path, size, consume)
+        val end = stat(path)
+        check(end.regular && end.size == size) { "设备文件大小已变化，请重新下载" }
+    }
+
+    private fun readContents(path: String, size: Long, consume: (ByteArray) -> Unit) {
         val window = if (size > 1916) batch?.invoke() else null
         if (window != null) {
             readPackageFile(path, size, window.frameSize, window.count, window.exchange, consume)
