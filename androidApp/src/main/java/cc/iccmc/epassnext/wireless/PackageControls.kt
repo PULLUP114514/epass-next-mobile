@@ -308,6 +308,7 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
 
     fun runJob(state: InstallState, target: InstallTarget?, resume: String? = null) {
         if (!enabled || dialog?.running == true) return
+        if (resume == null && listing == null) return
         val removing = state.removal != null
         val working = state.copy(phase = InstallPhase.WORKING,
             info = state.info?.let { it.copy(name = target?.name ?: it.name) })
@@ -336,6 +337,8 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                     }
                 }
                 val result = packages.poll(id)
+                // A successful job invalidates the old actions even if the next read is cancelled.
+                listing = null
                 job = null
                 val what = if (system) "系统组件" else "应用"
                 val label = when {
@@ -353,7 +356,7 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
                     if (e !is TimeoutCancellationException) throw e
                     status = "读取列表超时，请刷新。"
                 } catch (_: Exception) { status = "未能更新列表，请刷新。" }
-                dialog = working.copy(phase = InstallPhase.DONE, file = null, message = message)
+                dialog = working.copy(phase = InstallPhase.DONE, file = null, message = message + status)
             }
             try {
                 requireNotNull(connection).withWifi(::work)
@@ -423,6 +426,9 @@ internal fun PackageControls(connection: PackageConnection? = rememberPackageCon
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (reading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodyMedium)
+            if (data == null && status.isNotBlank()) {
+                TextButton(enabled = enabled, onClick = { readCatalog() }) { Text("重新读取设备") }
+            }
             if (!busy && job != null && dialog == null) TextButton(enabled = enabled, onClick = {
                 runJob(InstallState(InstallPhase.WORKING), null, job)
             }) { Text("查询上次任务") }

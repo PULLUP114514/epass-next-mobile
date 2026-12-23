@@ -59,6 +59,8 @@ class PackageControlsTest {
         private val hash = icon.sha256()
         var removed = false
         var installs = 0
+        var installedVersion = "2-r0"
+        var failNextCatalog = false
         var prepares = 0
         var preparedMount: Long? = null
         var uploads = 0
@@ -100,10 +102,15 @@ class PackageControlsTest {
                 "poll" -> {
                     assertEquals(request?.getString("job"), j)
                     if (request?.getString("action") == "install") {
-                        return reply.put("pending",false).put("request",request).put("downgrade",true)
+                        val current = installedVersion
+                        val version = request!!.getString("targetVersion")
+                        val downgrade = packageOrder(version, current) < 0
+                        val accepted = !downgrade || request!!.optBoolean("allowDowngrade")
+                        if (accepted) installedVersion = version
+                        return reply.put("pending",false).put("request",request).put("downgrade",downgrade)
                             .put("id","video_player").put("name","视频播放器").put("package","epass-video-player")
-                            .put("currentVersion","2-r0").put("version","1-r2").put("app_ver","1")
-                            .put("error",if (request!!.optBoolean("allowDowngrade")) 0 else 114).toString()
+                            .put("currentVersion",current).put("version",version).put("app_ver",version.substringBefore("-r"))
+                            .put("error",if (accepted) 0 else 114).toString()
                     }
                     removed = true
                     reply.put("pending", false).put("request", request)
@@ -117,9 +124,13 @@ class PackageControlsTest {
             if (remotePath == deviceIconPath(hash)) return icon
             if (remotePath.endsWith("/request.json")) return requireNotNull(prepared).toString().encodeToByteArray()
             assertEquals("/run/epass-packages/catalog.json", remotePath)
+            if (failNextCatalog) {
+                failNextCatalog = false
+                throw java.io.IOException("catalog interrupted")
+            }
             val app = if (removed || oldCatalog) "" else """,{"id":"video_player","name":"视频播放器","scope":"app",
                 "package":"epass-video-player","selected":true,"uuid":"5794ae54-c5b6-4d78-8cdd-6cb5fa4f48d2",
-                "source":"nand","iconVersion":"$hash","description":"播放视频文件","app_ver":"2","version":"2-r0","state":"active"}"""
+                "source":"nand","iconVersion":"$hash","description":"播放视频文件","app_ver":"${installedVersion.substringBefore("-r")}","version":"$installedVersion","state":"active"}"""
             return """{"schema":3,"abi":1,"sdMount":2147483680,"firmware":{"model":"ArkEPassNext R0.6","platform":"srgncity","arch":"riscv64","rootfs":"abcdef","touchVersion":100,"touchTarget":100},
                 "items":[{"id":"drm_app","name":"主界面","scope":"system","source":"rom","version":"1-r0","state":"active"},
                 {"id":"quick_start","name":"快速上手","app_ver":"2","description":"了解通行证","scope":"system","source":"rom","version":"2-r0","state":"active"}$app]}""".encodeToByteArray()
@@ -253,6 +264,44 @@ class PackageControlsTest {
 
     private fun awaitText(label: String) {
         ui.waitUntil(6000) { ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun committedUpdateDropsOldActionsUntilCatalogRetry() {
+        val dev = Fixture().apply { installedVersion = "0-r1" }
+        withPackage(dev) {
+            awaitText("更新")
+            ui.onNodeWithText("视频播放器  0").assertExists()
+            ui.runOnIdle { dev.failNextCatalog = true }
+            ui.onNodeWithText("更新").assertIsEnabled().performClick()
+            awaitText("应用已更新。未能更新列表，请刷新。")
+            ui.onNodeWithText("完成").performClick()
+            ui.onNodeWithText("未能更新列表，请刷新。").assertExists()
+            ui.onNodeWithText("视频播放器  0").assertDoesNotExist()
+            ui.onNodeWithText("移除").assertDoesNotExist()
+            ui.onNodeWithText("查询上次任务").assertDoesNotExist()
+            ui.onNodeWithText("重新读取设备").assertIsEnabled().performClick()
+            awaitText("视频播放器  1")
+            ui.onNodeWithText("移除").assertIsEnabled()
+            ui.onNodeWithText("重新读取设备").assertDoesNotExist()
+            assertEquals("1-r2", dev.installedVersion)
+            assertEquals(1, dev.prepares)
+            assertEquals(1, dev.uploads)
+            assertEquals(1, dev.installs)
+        }
+    }
+
+    @Test fun successfulRefreshImmediatelyShowsNewVersion() {
+        val dev = Fixture().apply { installedVersion = "0-r1" }
+        withPackage(dev) {
+            awaitText("更新")
+            ui.onNodeWithText("更新").assertIsEnabled().performClick()
+            awaitText("应用已更新。")
+            ui.onNodeWithText("完成").performClick()
+            awaitText("视频播放器  1")
+            ui.onNodeWithText("移除").assertIsEnabled()
+            ui.onNodeWithText("重新读取设备").assertDoesNotExist()
+            assertEquals(1, dev.installs)
+        }
     }
 
     @Test fun receivedEppkNeedsExplicitDowngradeApproval() {
