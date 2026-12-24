@@ -11,6 +11,7 @@ import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.lang.ref.WeakReference
 import cc.iccmc.epass.cast.CastLauncher
@@ -156,8 +157,16 @@ object NextWireless {
         val id = identity?.optString("device_id").orEmpty()
         peer.command(if (trimmed.isEmpty()) "ble-name-set" else "ble-name-set $trimmed")
         deviceAlias = trimmed.ifBlank { peer.hello?.defaultName ?: id }
-        val store = AndroidKeyStoreBleBondStore(context.applicationContext)
-        store.get(id)?.let { store.put(it.copy(alias = trimmed)) }
+        try {
+            withContext(Dispatchers.IO) {
+                val store = AndroidKeyStoreBleBondStore(context.applicationContext)
+                store.get(id)?.let { store.put(it.copy(alias = trimmed)) }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException("通行证已更新蓝牙名称，手机未能保存，请检查存储空间后重新连接", e)
+        }
         if (trimmed.isEmpty()) "已恢复默认蓝牙名称" else "蓝牙别名已更新为「$trimmed」"
     }
 

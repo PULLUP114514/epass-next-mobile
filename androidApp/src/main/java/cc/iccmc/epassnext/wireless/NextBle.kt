@@ -468,22 +468,45 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
                 cipher = BleHandshake.resume(info, record, ::exchangeAuth)
                 return
             }
+            suspend fun savePair(record: BleBondRecord) {
+                try {
+                    withContext(Dispatchers.IO) { bondStore.put(record) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IOException("手机未能保存蓝牙绑定，通行证可能已配对。请检查存储空间后重新配对", e)
+                }
+            }
             if (qrTicket != null) {
-                val prev = bondStore.get(info.id)?.bondId
+                // A fresh scan can replace an unreadable record after verifying the full device ID.
+                val prev = try { bondStore.get(info.id)?.bondId } catch (e: BondReadException) {
+                    if (expectedDeviceId == null) throw e
+                    null
+                }
                 val (c, rec) = BleHandshake.pair(
                     info, BlePairMode.QR, ticket = qrTicket, prevBondId = prev,
                     clientName = clientName, address = address,
                     exchange = ::exchangeAuth, awaitStatus = ::awaitStatus,
                 )
-                bondStore.put(rec)
+                savePair(rec)
                 cipher = c
                 return
             }
             var bond = bondStore.get(info.id)
             if (bond != null) {
                 try {
-                    cipher = BleHandshake.resume(info, bond, ::exchangeAuth)
-                    bondStore.put(bond.copy(alias = info.alias, defaultName = info.defaultName, lastAddress = address))
+                    val resumed = BleHandshake.resume(info, bond, ::exchangeAuth)
+                    val updated = bond.copy(alias = info.alias, defaultName = info.defaultName, lastAddress = address)
+                    if (updated != bond) {
+                        try {
+                            withContext(Dispatchers.IO) { bondStore.put(updated) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            throw IOException("手机未能更新蓝牙绑定，请检查存储空间后重试", e)
+                        }
+                    }
+                    cipher = resumed
                     return
                 } catch (e: BleAuthException) {
                     if (e.code == BleAuthErr.UNKNOWN_BOND) {
@@ -504,7 +527,7 @@ private class BleLink(private val onDisconnect: (BleLink) -> Unit) {
                     onNcCode = onNcCode, onRescueWait = onRescueWait,
                 )
             }
-            bondStore.put(rec)
+            savePair(rec)
             cipher = c
         } finally {
             runCatching { subscribe(authId, false) }

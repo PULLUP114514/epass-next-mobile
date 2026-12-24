@@ -8,6 +8,26 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class BleSecurityTest {
+    @Test fun bondWriteFailureRestoresThePreviousInMemoryValue() {
+        for (old in listOf(null, "original")) for (throws in listOf(false, true)) {
+            var cached = old
+            assertThrows(Exception::class.java) {
+                commitBond({
+                    cached = "replacement"
+                    if (throws) throw IOException("write failed")
+                    false
+                }, { cached = old })
+            }
+            assertEquals(old, cached)
+        }
+    }
+
+    @Test fun confirmedBondIsNotRestored() {
+        var rollback = false
+        commitBond({ true }, { rollback = true })
+        assertFalse(rollback)
+    }
+
     @Test fun pickerRequiresConnectableAndAnAuthenticationPath() {
         assertFalse(canSelectDevice(false, true, true, true))
         assertFalse(canSelectDevice(true, false, false, false))
