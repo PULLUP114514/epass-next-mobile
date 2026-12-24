@@ -36,7 +36,7 @@ class OtaImage(val target: OtaTarget, val data: ByteArray, val sha256: ByteArray
     init { target.validate(data); require(sha256.size == 32) }
 }
 
-data class OtaProgress(val target: OtaTarget, val received: Int, val durable: Int, val total: Int)
+data class OtaProgress(val target: OtaTarget, val received: Int, val durable: Int, val total: Int, val ack: OtaAck? = null)
 
 /** A phase starts before its first command, independently of acknowledged byte counts. */
 sealed class OtaStage(val message: String, val interrupted: String) {
@@ -152,7 +152,7 @@ suspend fun installImages(link: OtaLink, images: List<OtaImage>, stage: (OtaStag
                 (!end || (ack.state == 4 && ack.durable == data.size))) {
                 "OTA 确认的会话、进度或持久化字节不符"
             }
-            progress(OtaProgress(item.target, offset, ack.durable, data.size))
+            progress(OtaProgress(item.target, offset, ack.durable, data.size, ack))
         }
         val begin = ByteArray(40)
         begin.setLE(0, 4, data.size.toLong())

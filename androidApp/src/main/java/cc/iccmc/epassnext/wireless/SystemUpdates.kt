@@ -91,6 +91,9 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
         }
     }
     if (rescue && connected) OtaControls()
+    else if (connected && session.reboot != null) {
+        OutlinedButton(onClick = { session.bootUpdated() }, enabled = ready) { Text("启动新固件") }
+    }
     if (session.firmware.running) return
     if (!connected) {
         Text("连接通行证后自动检查更新")

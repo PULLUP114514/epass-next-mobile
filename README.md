@@ -197,4 +197,6 @@ Android 管理器从同一工作区的 `f1c_epass/devmanager` 迁入。投屏模
 
 本轮不更新 BMC 时，管理器会先清除上次暂存但未提交的 BMC。最终提交前会再次核对暂存状态。若提示提交结果待确认，请先检查设备状态和版本，避免重复提交。
 
+单镜像提交成功后，在「设备 → 系统更新」点「启动新固件」。如果启动前蓝牙断开，保持管理器运行并重新连接同一台通行证。管理器核对设备及本次提交回执后恢复按钮，启动前会再次核对。若已退出管理器或没有收到重启确认，先重新连接并检查运行版本。
+
 环境变量 `EPASS_TEST_RELEASE` 可指定系统 ZIP 的绝对路径，运行 `./gradlew :androidApp:testDebugUnitTest` 验证构建产物，运行 `./gradlew :androidApp:connectedDebugAndroidTest` 检查两个入口的清单与移除交互。

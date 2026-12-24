@@ -177,6 +177,26 @@ class WirelessProtocolTest {
         }
     }
 
+    @Test fun onlyAcknowledgedCommitPublishesTheLastImageReceipt() = runBlocking {
+        val images = listOf(image(OtaTarget.BMC), image(OtaTarget.BOOT))
+        for (failure in listOf(null, "ota-finish")) {
+            val device = OtaDevice(failure = failure)
+            var last: OtaAck? = null
+            var committed: OtaAck? = null
+            val result = runCatching {
+                installImages(device, images, { if (it == OtaStage.Committed) committed = last }) { last = it.ack }
+            }
+            assertEquals(failure == null, result.isSuccess)
+            if (failure != null) assertNull(committed)
+            else {
+                val ack = requireNotNull(committed)
+                assertEquals(2, ack.stage)
+                assertEquals(4, ack.state)
+                assertEquals(images.last().data.size, ack.durable)
+            }
+        }
+    }
+
     @Test fun mixedUpdateBindsBmcSessionDigestAndTargets() = runBlocking {
         val bmc = image(OtaTarget.BMC)
         bmc.sha256.fill(0xab.toByte())
