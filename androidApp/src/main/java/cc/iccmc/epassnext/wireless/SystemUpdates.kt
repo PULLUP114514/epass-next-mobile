@@ -50,6 +50,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
     var expand by remember { mutableStateOf(false) }
     val ready = !busy && !session.busy
     val canInstall = ready && catalog != null
+    val canUpdateFirmware = canInstall && !session.firmwarePending
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             val name = runCatching {
@@ -72,7 +73,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("系统更新", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
         RepositoryMenu(source, ready) { close ->
-            DropdownMenuItem(text = { Text("安装本地 ZIP") }, enabled = canInstall,
+            DropdownMenuItem(text = { Text("安装本地 ZIP") }, enabled = canUpdateFirmware,
                 onClick = { close(); pick.launch(arrayOf("*/*")) })
             DropdownMenuItem(text = { Text("安装系统组件 .eppk") }, onClick = { close(); onLocalPackage() })
             DropdownMenuItem(text = { Text("重新检查更新") }, onClick = { close(); checkAgain() })
@@ -93,6 +94,9 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
     if (rescue && connected) OtaControls()
     else if (connected && session.reboot != null) {
         OutlinedButton(onClick = { session.bootUpdated() }, enabled = ready) { Text("启动新固件") }
+    }
+    if (connected && session.firmwarePending && session.reboot == null && !session.firmware.running) {
+        OutlinedButton(onClick = { session.recheckFirmware() }, enabled = ready) { Text("重新核对提交状态") }
     }
     if (session.firmware.running) return
     if (!connected) {
@@ -132,7 +136,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
                 Text(latest.description)
                 if (current == null) Text("当前系统未匹配到唯一发布版本，安装可能降级。")
                 val action = if (current == null) "安装线上版本" else "一键升级"
-                Button(shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth(), enabled = canInstall, onClick = {
+                Button(shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth(), enabled = canUpdateFirmware, onClick = {
                     choice = UpdateChoice(latest.version, action, online = latest,
                         warning = if (current == null) "无法判断版本先后，可能降级。" else "")
                 }) { Text(action) }
@@ -151,7 +155,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(version.version, Modifier.weight(1f))
-                        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = canInstall && version != current, onClick = {
+                        OutlinedButton(shape = MaterialTheme.shapes.small, enabled = canUpdateFirmware && version != current, onClick = {
                             choice = UpdateChoice(version.version, action, online = version,
                                 warning = if (down || current == null) "旧版系统可能无法读取新版数据，请先备份重要文件。" else "")
                         }) { Text(action) }
@@ -172,7 +176,7 @@ internal fun SystemUpdates(source: RepositorySource, catalog: JSONObject?, conne
                     Text("通过 Wi-Fi 安装 $targets，完成后自动重启。上次未提交的 BMC 暂存将被清除。请保持供电，写入中断可能需要救援。")
                 }
             },
-            confirmButton = { TextButton(enabled = canInstall && peer != null, onClick = {
+            confirmButton = { TextButton(enabled = canUpdateFirmware && peer != null, onClick = {
                 choice = null
                 showProgress()
                 session.installRelease(context, requireNotNull(peer), selected.online, selected.local)

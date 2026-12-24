@@ -47,6 +47,10 @@ internal class FirmwareBoots {
     private var verified by mutableStateOf<PendingBoot?>(null)
 
     fun waiting(owner: String?) = owner != null && owner in pending
+    fun requireWritable(owner: String) {
+        check(!waiting(owner)) { "已有待启动的固件，请先核对并启动新固件" }
+    }
+
     fun command(owner: String?) = verified?.takeIf { it.owner == owner }?.command
     fun disconnect() { verified = null }
 

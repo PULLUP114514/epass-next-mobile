@@ -72,6 +72,35 @@ class FirmwareOwnershipTest {
         assertTrue(boots.waiting("A"))
     }
 
+    @Test fun rejectedRetryLeavesBootIntactAndDoesNotBlockAnotherDevice() = runBlocking {
+        val boots = FirmwareBoots()
+        boots.committed(bmc, connected = true)
+        repeat(3) {
+            val e = assertThrows(IllegalStateException::class.java) { boots.requireWritable("A") }
+            assertTrue(e.message!!.contains("已有待启动的固件"))
+            assertEquals("ota-reboot", boots.command("A"))
+            boots.requireWritable("B")
+        }
+        val sent = mutableListOf<String>()
+        assertTrue(boots.start("A", { true }) { sent.add(it); receipt() })
+        assertEquals(listOf("ota-status", "ota-reboot"), sent)
+        boots.requireWritable("A")
+    }
+
+    @Test fun failedQueryBlocksRewritesUntilConfirmedOrFullyReset() = runBlocking {
+        val boots = FirmwareBoots()
+        boots.committed(bmc, connected = true)
+        assertTrue(runCatching { boots.refresh("A", { true }) { throw IOException("unavailable") } }.isFailure)
+        assertNull(boots.command("A"))
+        assertThrows(IllegalStateException::class.java) { boots.requireWritable("A") }
+        assertTrue(boots.refresh("A", { true }) { receipt() })
+        assertEquals("ota-reboot", boots.command("A"))
+        assertThrows(IllegalStateException::class.java) { boots.requireWritable("A") }
+        assertFalse(boots.refresh("A", { true }) { "$idle repair=0 finished=0 guard_error=0" })
+        assertNull(boots.command("A"))
+        boots.requireWritable("A")
+    }
+
     @Test fun lostStartReplyRequiresRecheckAndOnlyFullIdleReleasesRecord() = runBlocking {
         for (reset in listOf(idle, "$idle repair=0 finished=0", "$idle repair=0 finished=0 guard_error=0")) {
             val boots = FirmwareBoots()

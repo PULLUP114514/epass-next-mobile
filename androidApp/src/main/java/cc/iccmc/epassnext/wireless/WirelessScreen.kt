@@ -250,7 +250,7 @@ internal fun OtaControls() {
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("写入${target.title}？") },
         text = { Text("${session.identity?.optString("device_id") ?: session.linkName}\n$fileName\n通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 写入，请保持设备供电。上次未提交的 BMC 暂存将被清除。") },
-        confirmButton = { TextButton(onClick = {
+        confirmButton = { TextButton(enabled = !session.firmwarePending && !session.busy, onClick = {
             confirm = false
             session.ota(context, target, Uri.parse(requireNotNull(file)), useWifi)
         }) { Text("开始升级") } },
@@ -271,7 +271,7 @@ internal fun OtaControls() {
                 FilterChip(!wifi, { wifi = false }, { Text("蓝牙") }, enabled = !session.busy)
             }
         }
-        Action("通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 升级", file != null) { confirm = true }
+        Action("通过 ${if (useWifi) "Wi-Fi" else "蓝牙"} 升级", file != null && !session.firmwarePending) { confirm = true }
         if (session.reboot != null) Action("启动新固件") { session.bootUpdated() }
     }
 }

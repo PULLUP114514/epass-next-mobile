@@ -96,6 +96,7 @@ object NextWireless {
         private set
     private val boots = FirmwareBoots()
     internal val reboot get() = boots.command(identity?.optString("device_id"))
+    internal val firmwarePending get() = boots.waiting(identity?.optString("device_id"))
     internal val connected get() = identity != null
 
     internal suspend fun <T> withMaterialTransfer(http: ManagementHttp, action: suspend () -> T): T {
@@ -238,9 +239,7 @@ object NextWireless {
             automaticClock = automaticClockMessage { syncWirelessClock(false, connection::command) }
             if (boots.waiting(id)) {
                 firmware.message = try {
-                    if (boots.refresh(id, { ble === connection }, connection::command))
-                        "上次提交已确认，可启动新固件"
-                    else "上次提交状态已改变，请检查固件版本"
+                    refreshBoot(connection, id)
                 } catch (e: Exception) {
                     if (e is CancellationException && e !is TimeoutCancellationException) throw e
                     "无法确认上次提交，请重连核对设备状态"
@@ -635,6 +634,7 @@ object NextWireless {
                 OtaImage(t, bytes, MessageDigest.getInstance("SHA-256").digest(bytes))
             }
             val peer = requireNotNull(ble)
+            boots.requireWritable(requireNotNull(identity).getString("device_id"))
             val image = load(target, uri)
             uploadFirmware(context, peer, listOf(image), preferWifi, false)
         }
@@ -643,6 +643,7 @@ object NextWireless {
         perform(firmware, "正在准备系统更新…") {
             val peer = requireNotNull(ble)
             check(identity === device) { "设备已改变，请重新检查更新" }
+            boots.requireWritable(device.getString("device_id"))
             val catalog = readBleCatalog(device)
             val images = withContext(Dispatchers.IO) {
                 val tmp = File.createTempFile("firmware-", ".zip", context.cacheDir)
@@ -665,6 +666,7 @@ object NextWireless {
                                        preferWifi: Boolean, autoBoot: Boolean): String {
         check(ble === peer) { "设备已改变，请重新选择" }
         val owner = requireNotNull(identity).getString("device_id")
+        boots.requireWritable(owner)
         val cmd = if (images.any { it.target == OtaTarget.BMC }) "ota-reboot" else "boot"
         var lastAck: OtaAck? = null
         var lastReport = 0L
@@ -700,6 +702,14 @@ object NextWireless {
         return if (boots.start(owner, { ble === peer }, peer::command))
             "固件已提交，已请求重启。启动后请重新连接检查版本。"
         else "固件已提交，未收到重启确认。请重新连接检查版本。"
+    }
+
+    private suspend fun refreshBoot(peer: NextBle, owner: String): String =
+        if (boots.refresh(owner, { ble === peer }, peer::command)) "上次提交已确认，可启动新固件"
+        else "上次提交状态已改变，请检查固件版本"
+
+    internal fun recheckFirmware() = perform(firmware, "正在核对上次提交…") {
+        refreshBoot(requireNotNull(ble) { "请先连接完成更新的设备" }, requireNotNull(identity).getString("device_id"))
     }
 
     internal fun bootUpdated() = perform(firmware, "正在启动新固件…") {
